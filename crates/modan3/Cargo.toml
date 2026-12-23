@@ -1,0 +1,14 @@
+[package]
+name = "modan3"
+description = "Modan3 desktop application."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+modan3-core = { path = "../modan3-core" }
