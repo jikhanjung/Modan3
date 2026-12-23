@@ -1,0 +1,2 @@
+# Test files must arrive byte for byte on every OS.
+crates/modan3-core/tests/fixtures/** -text

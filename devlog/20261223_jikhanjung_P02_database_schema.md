@@ -1,6 +1,7 @@
 # P02 · 새 데이터베이스 스키마 (2026-12-23)
 
-상태: **설계안.** 아직 코드가 없다. 구현은 P01의 M3에서 한다.
+상태: **구현함** (2026-12-24, devlog 004). 스키마 전문은 `crates/modan3-core/src/library/schema.sql`이고, 아래
+글은 구현하면서 바뀐 곳까지 고친 것이다.
 
 사용자: "새 DB 를 사용하면 스키마도 새로 짜는 게 좋겠지."
 
@@ -11,7 +12,7 @@
 | 랜드마크가 한 문자열(`landmark_str`) | 구분자 추측, 빈 칸 처리 오류의 원인 | 랜드마크마다 한 행 |
 | 랜드마크를 순번으로만 구분 | 하나를 지우면 wireframe과 이름이 밀린다. 표본마다 개수가 다를 수 있다 | 데이터셋의 랜드마크 **정의**를 id로 참조. 순서는 따로 |
 | 변수 값이 순서로 연결된 한 문자열 | 이름과 값이 어긋날 수 있다 | 변수마다 한 행 |
-| 준랜드마크가 랜드마크 목록에 섞여 저장 | 원본과 파생값이 어긋날 수 있다 | 추적 원본만 저장하고 필요할 때 계산 |
+| 곡선의 추적선과 클릭한 점이 JSON 열 둘 | 곡선 정의와 어긋나도 알 수 없다 | 곡선마다 한 행. 준랜드마크는 Modan2처럼 저장하지 않고 필요할 때 계산 |
 | 윤곽은 데이터셋 모드로 계획됨 (Modan2 P02) | 만들 때 정하면 바꿀 수 없다 | 모드 없음. 아래 참고 |
 | 분석 결과가 23개 열에 나뉨 | 분석이 늘 때마다 열 추가 | 설정, 입력, 결과를 JSON 셋으로 |
 
@@ -26,175 +27,39 @@
 같은 표본의 같은 추적선을 준랜드마크로도, EFA로도 분석해 비교할 수 있다. 한 분석 안에서는 모든 표본이
 같은 입력을 쓰므로 벡터가 섞이지 않는다. 하모닉 개수와 정규화 방식은 `parameters`에 둔다.
 
-## 스키마
+## 표
 
-```sql
-PRAGMA application_id = 0x4D444E33;  -- "MDN3"
-PRAGMA user_version = 1;
-
-CREATE TABLE dataset (
-    id          INTEGER PRIMARY KEY,
-    uuid        TEXT NOT NULL UNIQUE,
-    parent_id   INTEGER REFERENCES dataset(id) ON DELETE CASCADE,
-    name        TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    dimension   INTEGER NOT NULL CHECK (dimension IN (2, 3)),
-    position    INTEGER NOT NULL DEFAULT 0,
-    created_at  TEXT NOT NULL,
-    modified_at TEXT NOT NULL,
-    CHECK (parent_id IS NULL OR parent_id <> id)
-) STRICT;
-CREATE INDEX dataset_parent ON dataset(parent_id);
-
--- 데이터셋의 랜드마크 정의. 표본은 이 정의를 참조하므로 개수가 어긋날 수 없다.
-CREATE TABLE landmark_def (
-    id          INTEGER PRIMARY KEY,
-    dataset_id  INTEGER NOT NULL REFERENCES dataset(id) ON DELETE CASCADE,
-    position    INTEGER NOT NULL,
-    name        TEXT NOT NULL DEFAULT '',
-    description TEXT NOT NULL DEFAULT '',
-    baseline    INTEGER CHECK (baseline BETWEEN 1 AND 3),
-    UNIQUE (id, dataset_id),
-    UNIQUE (dataset_id, baseline)
-) STRICT;
-CREATE INDEX landmark_def_order ON landmark_def(dataset_id, position);
-
-CREATE TABLE edge (
-    dataset_id INTEGER NOT NULL,
-    from_id    INTEGER NOT NULL,
-    to_id      INTEGER NOT NULL,
-    PRIMARY KEY (from_id, to_id),
-    CHECK (from_id < to_id),
-    FOREIGN KEY (from_id, dataset_id) REFERENCES landmark_def(id, dataset_id) ON DELETE CASCADE,
-    FOREIGN KEY (to_id, dataset_id) REFERENCES landmark_def(id, dataset_id) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE polygon (
-    id         INTEGER PRIMARY KEY,
-    dataset_id INTEGER NOT NULL REFERENCES dataset(id) ON DELETE CASCADE,
-    UNIQUE (id, dataset_id)
-) STRICT;
-CREATE TABLE polygon_vertex (
-    polygon_id  INTEGER NOT NULL,
-    dataset_id  INTEGER NOT NULL,
-    position    INTEGER NOT NULL,
-    landmark_id INTEGER NOT NULL,
-    PRIMARY KEY (polygon_id, position),
-    FOREIGN KEY (polygon_id, dataset_id) REFERENCES polygon(id, dataset_id) ON DELETE CASCADE,
-    FOREIGN KEY (landmark_id, dataset_id) REFERENCES landmark_def(id, dataset_id) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
-
--- 곡선 정의. 닫힌 곡선 하나가 EFA의 윤곽이 된다.
-CREATE TABLE curve_def (
-    id             INTEGER PRIMARY KEY,
-    dataset_id     INTEGER NOT NULL REFERENCES dataset(id) ON DELETE CASCADE,
-    position       INTEGER NOT NULL,
-    name           TEXT NOT NULL DEFAULT '',
-    description    TEXT NOT NULL DEFAULT '',
-    closed         INTEGER NOT NULL DEFAULT 0 CHECK (closed IN (0, 1)),
-    semi_landmarks INTEGER NOT NULL CHECK (semi_landmarks >= 2),
-    UNIQUE (id, dataset_id)
-) STRICT;
-
-CREATE TABLE variable (
-    id         INTEGER PRIMARY KEY,
-    dataset_id INTEGER NOT NULL REFERENCES dataset(id) ON DELETE CASCADE,
-    position   INTEGER NOT NULL,
-    name       TEXT NOT NULL,
-    UNIQUE (dataset_id, name),
-    UNIQUE (id, dataset_id)
-) STRICT;
-
-CREATE TABLE specimen (
-    id            INTEGER PRIMARY KEY,
-    uuid          TEXT NOT NULL UNIQUE,
-    dataset_id    INTEGER NOT NULL REFERENCES dataset(id) ON DELETE CASCADE,
-    position      INTEGER NOT NULL,
-    name          TEXT NOT NULL,
-    description   TEXT NOT NULL DEFAULT '',
-    pixels_per_mm REAL CHECK (pixels_per_mm > 0),
-    created_at    TEXT NOT NULL,
-    modified_at   TEXT NOT NULL,
-    UNIQUE (id, dataset_id)
-) STRICT;
-CREATE INDEX specimen_order ON specimen(dataset_id, position);
-
--- 행이 없으면 아직 찍지 않은 것, missing = 1 이면 찍을 수 없는 것이다.
-CREATE TABLE landmark (
-    specimen_id INTEGER NOT NULL,
-    dataset_id  INTEGER NOT NULL,
-    landmark_id INTEGER NOT NULL,
-    missing     INTEGER NOT NULL DEFAULT 0 CHECK (missing IN (0, 1)),
-    x REAL, y REAL, z REAL,
-    PRIMARY KEY (specimen_id, landmark_id),
-    CHECK (missing = 1 OR (x IS NOT NULL AND y IS NOT NULL)),
-    FOREIGN KEY (specimen_id, dataset_id) REFERENCES specimen(id, dataset_id) ON DELETE CASCADE,
-    FOREIGN KEY (landmark_id, dataset_id) REFERENCES landmark_def(id, dataset_id) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
-
--- 추적한 원본. 준랜드마크와 EFA 계수는 저장하지 않고 여기서 계산한다.
-CREATE TABLE curve_trace (
-    specimen_id INTEGER NOT NULL,
-    dataset_id  INTEGER NOT NULL,
-    curve_id    INTEGER NOT NULL,
-    points      TEXT NOT NULL CHECK (json_valid(points)),
-    anchors     TEXT CHECK (json_valid(anchors)),
-    PRIMARY KEY (specimen_id, curve_id),
-    FOREIGN KEY (specimen_id, dataset_id) REFERENCES specimen(id, dataset_id) ON DELETE CASCADE,
-    FOREIGN KEY (curve_id, dataset_id) REFERENCES curve_def(id, dataset_id) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE variable_value (
-    specimen_id INTEGER NOT NULL,
-    dataset_id  INTEGER NOT NULL,
-    variable_id INTEGER NOT NULL,
-    value       TEXT NOT NULL,
-    PRIMARY KEY (specimen_id, variable_id),
-    FOREIGN KEY (specimen_id, dataset_id) REFERENCES specimen(id, dataset_id) ON DELETE CASCADE,
-    FOREIGN KEY (variable_id, dataset_id) REFERENCES variable(id, dataset_id) ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE attachment (
-    id            INTEGER PRIMARY KEY,
-    specimen_id   INTEGER NOT NULL REFERENCES specimen(id) ON DELETE CASCADE,
-    kind          TEXT NOT NULL CHECK (kind IN ('image', 'image_original', 'model')),
-    original_name TEXT NOT NULL,
-    extension     TEXT NOT NULL,
-    size          INTEGER NOT NULL,
-    sha256        TEXT NOT NULL,
-    captured_at   TEXT,
-    added_at      TEXT NOT NULL,
-    UNIQUE (specimen_id, kind)
-) STRICT;
-
--- 분석은 실행 당시의 입력을 함께 보관한다. 표본이 바뀌거나 지워져도 결과는 그대로다.
-CREATE TABLE analysis (
-    id          INTEGER PRIMARY KEY,
-    uuid        TEXT NOT NULL UNIQUE,
-    dataset_id  INTEGER NOT NULL REFERENCES dataset(id) ON DELETE CASCADE,
-    name        TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    source      TEXT NOT NULL CHECK (source IN ('landmarks', 'landmarks_and_curves', 'outline')),
-    app_version TEXT NOT NULL,
-    parameters  TEXT NOT NULL CHECK (json_valid(parameters)),
-    input       TEXT NOT NULL CHECK (json_valid(input)),
-    results     TEXT NOT NULL CHECK (json_valid(results)),
-    view        TEXT CHECK (json_valid(view)),
-    created_at  TEXT NOT NULL
-) STRICT;
-CREATE INDEX analysis_dataset ON analysis(dataset_id);
-```
+| 표 | 한 행은 | 비고 |
+|---|---|---|
+| `dataset` | 데이터셋 | `parent_id`로 나무를 이룬다. 차원은 2 또는 3 |
+| `landmark_def` | 데이터셋의 랜드마크 정의 | 이름, 순서, 기준선(1–3). 표본은 이 정의를 참조하므로 개수가 어긋날 수 없다 |
+| `edge`, `polygon`, `polygon_vertex` | 와이어프레임의 선, 면, 면의 꼭짓점 | |
+| `curve_def` | 곡선 정의 | 닫힌 곡선 하나가 EFA의 윤곽이 된다. 준랜드마크 개수는 여기에 |
+| `variable`, `variable_value` | 변수, 표본의 값 | |
+| `specimen` | 표본 | |
+| `landmark` | 표본에 찍은 랜드마크 | 행이 없으면 아직 찍지 않은 것, `missing = 1`이면 찍을 수 없는 것 |
+| `curve_trace` | 추적한 원본과 클릭한 점 | 좌표는 JSON |
+| `attachment` | 표본의 파일 | 이미지, 줄이기 전 원본, 3D 모델 하나씩 |
+| `analysis` | 저장한 분석 | 어느 곡선의 윤곽이었는지 이름과 함께 남긴다 |
+| `analysis_data` | 분석의 입력과 결과 | 몇 MB씩 되므로 목록을 읽을 때 건드리지 않게 따로 둔다 |
 
 ## 규칙
 
 - 연결할 때마다 `PRAGMA foreign_keys = ON`. SQLite는 기본으로 외래 키를 검사하지 않는다.
 - 여러 표에 있는 `dataset_id`는 중복이 아니라 안전장치다. 복합 외래 키가 다른 데이터셋의 랜드마크나
   변수를 연결하지 못하게 막는다.
-- 스키마 버전은 `user_version`. 더 새로운 버전의 DB는 열지 않고 알린다. 마이그레이션 전에 백업한다.
+- 스키마 버전은 `user_version`. 더 새로운 버전의 DB는 열지 않고 알린다. 열어 둔 사이에 다른 프로그램이
+  올린 경우에도 쓰지 않도록, 쓸 때마다 다시 확인한다. 마이그레이션 전에 `backups/`에 백업한다.
+- id는 다시 쓰지 않는다(`AUTOINCREMENT`). 다른 창, 실행 취소, 저장한 분석이 쥐고 있는 id가 새 표본을
+  가리키면 안 된다.
+- 바꾸는 일은 모두 되거나 하나도 되지 않는다. 여러 일을 묶으려면 `Library::change`를 쓴다.
+- 다른 사람에게서 받은 라이브러리일 수 있다. 트리거와 뷰는 실행하지 않고, DB에 적힌 이름이 라이브러리
+  폴더 밖의 경로가 되지 않게 검사한다.
 - WAL은 쓰지 않는다. 라이브러리를 네트워크 드라이브에 둘 수 있기 때문이다.
 - 시각은 UTC ISO 8601 문자열.
-- 첨부 파일은 `files/<specimen uuid>/<kind>.<extension>`. 경로는 저장하지 않고 계산하므로 라이브러리를
-  통째로 옮겨도 된다. DB 행을 지운 뒤 파일을 지운다.
+- 첨부 파일은 `files/<specimen uuid>/<kind>-<token>.<extension>`. 경로는 저장하지 않고 계산하므로 라이브러리를
+  통째로 옮겨도 된다. `token`은 파일마다 새로 만들어 한 번만 쓴다. 덮어쓰는 일이 없으므로, 두 프로그램이
+  같은 표본에 동시에 붙이거나 도중에 꺼져도 DB가 가리키는 파일은 온전하다. DB 행을 지운 뒤 파일을 지운다.
 - 차원에 맞는 좌표인지(2D인데 z가 있는지)와 데이터셋 트리의 순환은 SQL로 막지 못하므로 코드에서 검사한다.
 
 ## Modan2에서 가져오기
@@ -202,7 +67,14 @@ CREATE INDEX analysis_dataset ON analysis(dataset_id);
 - 원본 DB는 읽기 전용으로 연다.
 - 순번으로 된 wireframe, polygon, baseline, 이름을 랜드마크 정의로 바꾼다. 표본마다 개수가 다르면 가장 많은
   쪽에 맞추고, 모자란 랜드마크는 "아직 찍지 않음"으로 둔다.
-- `curve_config_json`이 있으면 그 범위의 점은 준랜드마크이므로 랜드마크로 옮기지 않는다. 추적 원본이 없는
-  표본은 그 점들을 추적선으로 저장한다.
+- `landmark_str`의 점은 모두 고정 랜드마크다. 처음 설계에는 준랜드마크가 섞여 있다고 적었는데 틀렸다: Modan2가
+  준랜드마크를 목록에 넣은 것은 개발 중 하루뿐이고 배포된 적이 없다. 곡선은 추적 원본(`curve_raw_json`)에서
+  가져온다.
 - 좌표 일부만 결측인 랜드마크는 `missing = 1`로 두고 남은 좌표를 보존한다.
-- 저장된 분석 결과를 옮길지는 M3에서 정한다. 새 버전에서 다시 계산하면 값이 조금 달라질 수 있다.
+- 촬영일은 사진 파일 안에 그 날짜가 있을 때만 가져온다. Modan2는 EXIF가 없으면 파일이 바뀐 날짜를 같은 칸에
+  적는다. 사진 안에 날짜가 여럿이면 가장 이른 것이 찍은 날이다.
+- 저장된 분석은 옮기지 않고 개수만 알린다. 표본과 설정이 그대로 오므로 새로 분석할 수 있고, 옛 결과를
+  옮기면 다른 프로그램이 계산한 값을 Modan3의 결과로 보이게 된다.
+- 파일을 먼저 복사하고 DB는 마지막에 한 번에 쓴다. 도중에 멈추거나 실패하면 아무것도 남지 않는다
+  (프로그램이 강제로 종료된 때만 복사한 파일이 남는다). 읽을 수 없는 파일이 있으면 그 파일만 빼고 이유를
+  알린다. 원본 DB는 시작할 때 메모리로 복사하므로 Modan2를 계속 써도 된다.
