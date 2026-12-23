@@ -56,7 +56,6 @@ impl SelfTest {
         {
             finish(Err(format!("tab {tab}: {e}")));
         }
-        println!("tab {tab}: ok, {}x{}", image.width(), image.height());
         self.frame = 0;
         *tab += 1;
         if *tab == tabs {
@@ -84,30 +83,40 @@ fn finish(result: Result<(), String>) -> ! {
     }
 }
 
-/// The 3D tab must have a shaded surface in each quarter of the window; the others must
-/// show more than a flat background.
+/// Looks for what only a working tab shows: the redrawn outline, a shaded surface in
+/// each of the four views, text in the lower half of the table, the points of the plot.
 fn check(image: &egui::ColorImage, tab: usize) -> Result<(), String> {
     let [w, h] = image.resolution();
-    let colors = |x0: usize, y0: usize, across: usize, down: usize| {
-        (y0..y0 + down)
-            .flat_map(|y| (x0..x0 + across).map(move |x| image.pixels()[y * w + x]))
-            .collect::<HashSet<_>>()
-            .len()
+    let area = |x: usize, y: usize, across: usize, down: usize| {
+        (y..y + down).flat_map(move |y| (x..x + across).map(move |x| image.pixels()[y * w + x]))
     };
-    if tab != 1 {
-        let n = colors(0, 0, w, h);
-        return if n > 8 {
-            Ok(())
-        } else {
-            Err(format!("only {n} colours"))
-        };
-    }
-    // Stay clear of the text at the top.
-    for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-        let n = colors(x * w / 2 + w / 8, y * h / 2 + h / 6, w / 4, h / 4);
-        if n < 30 {
-            return Err(format!("view {x},{y} has only {n} colours"));
+    let colors = |x, y, across, down| {
+        let all: HashSet<_> = area(x, y, across, down).collect();
+        all.len()
+    };
+    // Stay clear of the tab bar at the top.
+    let count =
+        |wanted: fn(&egui::Color32) -> bool| area(0, h / 10, w, h - h / 10).filter(wanted).count();
+    let (what, found, needed) = match tab {
+        0 => {
+            let blue = count(|c| c.b() > 200 && c.r() < 130 && (130..210).contains(&c.g()));
+            ("blue outline pixels", blue, 500)
         }
+        1 => {
+            let views = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                .map(|(x, y)| colors(x * w / 2 + w / 8, y * h / 2 + h / 6, w / 4, h / 4));
+            let least = views.into_iter().min().unwrap_or(0);
+            ("colours in the emptiest 3D view", least, 30)
+        }
+        2 => ("colours in the lower rows", colors(0, h / 2, w, h / 3), 20),
+        _ => {
+            let red = count(|c| c.r() > 150 && c.g() < 120 && c.b() < 120);
+            ("red plot pixels", red, 200)
+        }
+    };
+    println!("tab {tab}: {found} {what} in {w}x{h}, at least {needed} needed");
+    if found < needed {
+        return Err(format!("only {found} {what}"));
     }
     Ok(())
 }

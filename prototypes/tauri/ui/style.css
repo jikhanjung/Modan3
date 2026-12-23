@@ -2,11 +2,14 @@
 [hidden] { display: none !important; }
 html, body { height: 100%; margin: 0; }
 body { display: flex; flex-direction: column; background: #1b1b1b; color: #ccc; font: 14px system-ui, sans-serif; }
-nav { padding: 6px; border-bottom: 1px solid #444; }
-button { background: #333; color: #ddd; border: 0; border-radius: 4px; padding: 4px 10px; font: inherit; }
+/* What is above a canvas is a multiple of 4 px high, so that at 125, 150 and 175 % the
+   canvas starts on a whole pixel and is not blurred. */
+nav { height: 40px; padding: 6px; border-bottom: 1px solid #444; }
+button { background: #333; color: #ddd; border: 0; border-radius: 4px; padding: 4px 10px; font: inherit; line-height: normal; }
 button.on { background: #0a5a88; color: #fff; }
 section { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 0 8px 8px; }
-section p { margin: 8px 0; }
+section p { flex: none; height: 40px; margin: 0; line-height: 40px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#notice { color: #ff7a6b; }
 label { margin-right: 12px; }
 input[type="range"] { vertical-align: middle; }
 canvas { flex: 1; min-height: 0; width: 100%; background: #181818; touch-action: none; }

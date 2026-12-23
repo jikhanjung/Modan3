@@ -77,7 +77,10 @@ impl Points {
     /// Centred on the origin and scaled to centroid size 1.
     pub(crate) fn centred_unit(&self) -> Result<Self> {
         let size = self.centroid_size();
-        if !size.is_finite() || size <= f64::EPSILON {
+        // The centroid carries rounding errors, so equal points rarely give exactly 0.
+        let largest = self.coords.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let noise = 1e-12 * largest * (self.coords.len() as f64).sqrt();
+        if !size.is_finite() || size <= noise {
             return Err(Error::invalid("all points coincide, so there is no shape"));
         }
         let c = self.centroid();

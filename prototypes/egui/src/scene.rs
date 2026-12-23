@@ -89,6 +89,12 @@ pub struct View {
     )>,
 }
 
+/// Whether the buffers for `mesh` stay below wgpu's default limit of 256 MiB each.
+pub fn fits(mesh: &Mesh) -> bool {
+    const LIMIT: usize = 256 << 20;
+    mesh.vertices().len() * 24 <= LIMIT && mesh.triangles().len() * 12 <= LIMIT
+}
+
 impl Scene {
     /// `mesh` must already be centred and scaled to the unit sphere.
     pub fn new(state: &RenderState, mesh: &Mesh) -> Self {

@@ -1,6 +1,9 @@
 //! Triangle meshes: reading OBJ and picking a point on the surface.
 
+use std::borrow::Cow;
+
 use crate::error::{Error, Result};
+use crate::text::lines;
 
 pub type Vec3 = [f64; 3];
 
@@ -43,12 +46,22 @@ impl Mesh {
     }
 
     /// Reads the geometry of a Wavefront OBJ file. Materials, texture coordinates
-    /// and stored normals are ignored; polygons are split into triangles.
+    /// and stored normals are ignored. Polygons are split into triangles; those
+    /// with more than 4 corners must be convex.
     pub fn from_obj(text: &str) -> Result<Self> {
         let mut vertices: Vec<Vec3> = Vec::new();
         let mut triangles = Vec::new();
-        for (i, line) in text.lines().enumerate() {
-            let number = i + 1;
+        let mut unfinished: Option<(usize, String)> = None;
+        for (number, line) in lines(text) {
+            let line = line.split('#').next().unwrap_or_default().trim_end();
+            let (number, line) = match unfinished.take() {
+                Some((first, start)) => (first, Cow::Owned(start + line)),
+                None => (number, Cow::Borrowed(line)),
+            };
+            if let Some(start) = line.strip_suffix('\\') {
+                unfinished = Some((number, format!("{start} ")));
+                continue;
+            }
             let mut fields = line.split_whitespace();
             match fields.next() {
                 Some("v") => {
@@ -67,12 +80,19 @@ impl Mesh {
                         .collect::<Option<Vec<u32>>>()
                         .filter(|f| f.len() >= 3)
                         .ok_or_else(|| Error::parse(number, "the face is not valid"))?;
+                    let mut face = face;
+                    if is_notched(&face, &vertices) {
+                        face.rotate_left(1);
+                    }
                     for k in 1..face.len() - 1 {
                         triangles.push([face[0], face[k], face[k + 1]]);
                     }
                 }
                 _ => {}
             }
+        }
+        if let Some((number, _)) = unfinished {
+            return Err(Error::parse(number, "the file ends within this line"));
         }
         Self::new(vertices, triangles)
     }
@@ -177,6 +197,19 @@ fn obj_index(field: &str, count: usize) -> Option<u32> {
     u32::try_from(zero_based).ok()
 }
 
+/// Whether splitting a quad from its first corner would cover the notch of a concave
+/// one. Splitting it from the next corner is right then.
+fn is_notched(face: &[u32], vertices: &[Vec3]) -> bool {
+    let corner = |i: usize| face.get(i).and_then(|&i| vertices.get(i as usize));
+    let (4, Some(&a), Some(&b), Some(&c), Some(&d)) =
+        (face.len(), corner(0), corner(1), corner(2), corner(3))
+    else {
+        return false;
+    };
+    let across = sub(c, a);
+    dot(cross(sub(b, a), across), cross(across, sub(d, a))) < 0.0
+}
+
 fn sub(a: Vec3, b: Vec3) -> Vec3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -236,6 +269,34 @@ mod tests {
         let sliver = vec![[0.0, 0.0, 1.0], [1e-17, 0.0, 1.0], [0.1, 1e-17, 0.9]];
         let m = Mesh::new(sliver, vec![[0, 1, 2]]).unwrap();
         assert!(m.pick([0.0, 0.0, 5.0], [0.0, 0.0, -10.0]).is_none());
+    }
+
+    #[test]
+    fn reads_files_as_other_programs_write_them() {
+        let plain = Mesh::from_obj("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 9 9 9\nf 1 2 3\n").unwrap();
+        for text in [
+            "\u{feff}v 0 0 0\nv 1 0 0\nv 1 1 0\nv 9 9 9\nf 1 2 3\n",
+            "v 0 0 0\rv 1 0 0\rv 1 1 0\rv 9 9 9\rf 1 2 3\r",
+            "v 0 0 0\r\nv 1 0 0 # b\r\nv 1 1 \\\r\n0\r\nv 9 9 9\r\nf 1 2 \\\r\n 3 # a face\r\n",
+        ] {
+            assert_eq!(Mesh::from_obj(text).unwrap(), plain, "{text:?}");
+        }
+        let error = Mesh::from_obj("v 0 0 0\nf 1 \\\n x \\\n1\n").unwrap_err();
+        assert!(matches!(error, Error::Parse { line: 2, .. }));
+        assert!(Mesh::from_obj("v 0 0 0\nf 1 1 1\nf 1 1 \\").is_err());
+    }
+
+    #[test]
+    fn the_notch_of_a_concave_quad_stays_open() {
+        for face in ["1 2 3 4", "2 3 4 1", "3 4 1 2", "4 1 2 3", "4 3 2 1"] {
+            let obj = format!("v 0 0 0\nv 1 0.5 0\nv 2 0 0\nv 1 2 0\nf {face}\n");
+            let m = Mesh::from_obj(&obj).unwrap();
+            let down = |x, y| m.pick([x, y, 5.0], [0.0, 0.0, -1.0]);
+            assert!(down(1.0, 0.2).is_none(), "{face}");
+            assert!(down(1.0, 1.0).is_some() && down(0.3, 0.3).is_some());
+            let z = m.normals()[0][2];
+            assert!(m.normals().iter().all(|n| (n[2] - z).abs() < 1e-12));
+        }
     }
 
     #[test]

@@ -16,7 +16,7 @@ case "$(uname -s)" in
 esac
 # Without this the .exe needs the Visual C++ runtime installed.
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
-export MACOSX_DEPLOYMENT_TARGET=11.0
+export MACOSX_DEPLOYMENT_TARGET=12.0
 
 name=Modan3-prototypes-v$version-$platform
 stage=$(mktemp -d)/$name

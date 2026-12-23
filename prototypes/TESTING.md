@@ -11,15 +11,15 @@ Modan3의 화면을 egui와 Tauri 중 무엇으로 만들지 정하기 위한 �
 
 - Windows: modan3-egui.exe, modan3-tauri.exe. 경고 창에서 "추가 정보" -> "실행".
   Tauri 쪽은 WebView2가 필요합니다 (Windows 11에는 들어 있습니다).
-  egui 쪽은 오류를 볼 수 있도록 콘솔 창이 함께 열립니다.
-- macOS (11 이상): 압축을 푼 폴더에서 터미널로
+- macOS (12 이상): 압축을 푼 폴더에서 터미널로
       xattr -dr com.apple.quarantine .
   를 한 번 실행한 뒤 앱을 엽니다.
 - Linux (Ubuntu 24.04 이상): 필요한 패키지는
       sudo apt install libwebkit2gtk-4.1-0 libxkbcommon-x11-0
 
 3D 메시는 기본으로 구(egui)와 정육면체(Tauri)를 보여 줍니다. 다른 OBJ 파일은 명령줄에서 넘깁니다.
-Windows에서는 OBJ 파일을 exe 위에 끌어다 놓아도 됩니다.
+Windows에서는 OBJ 파일을 exe 위에 끌어다 놓아도 됩니다. 파일을 열지 못하면 3D 메시 탭에 이유가
+빨간 글씨로 나옵니다.
 
     modan3-egui.exe mesh.obj
     "Modan3 egui prototype.app/Contents/MacOS/modan3-egui" mesh.obj

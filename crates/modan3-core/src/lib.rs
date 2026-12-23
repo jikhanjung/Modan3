@@ -11,6 +11,9 @@ pub mod mesh;
 pub mod pca;
 pub mod procrustes;
 pub mod shape;
+#[cfg(test)]
+mod testing;
+mod text;
 pub mod tps;
 
 pub use error::{Error, Result};

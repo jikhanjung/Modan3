@@ -61,6 +61,10 @@ jobs:
             mesa-vulkan-drivers xvfb fonts-noto-cjk
       - name: Build and pack
         run: prototypes/package.sh "${{ needs.verify-version.outputs.version }}" dist
+      # Reuses what package.sh has built.
+      - name: Camera test of the egui prototype
+        if: runner.os == 'Linux'
+        run: cd prototypes/egui && cargo test --release --locked --target x86_64-unknown-linux-gnu
       - name: Run the packed programs
         timeout-minutes: 10
         run: |

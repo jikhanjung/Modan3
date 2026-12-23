@@ -172,7 +172,8 @@ impl Efa {
 ///
 /// With `Full`, each specimen takes whichever of its two equivalent half-turn
 /// versions lies closer to the mean, so that otherwise identical outlines do not
-/// split into two clusters.
+/// split into two clusters. Where the even harmonics are too weak to tell the versions
+/// apart, the choice can depend on the order of the specimens.
 pub fn efa_matrix(
     outlines: &[Points],
     harmonics: usize,
@@ -187,7 +188,7 @@ pub fn efa_matrix(
     }
     if mode == Normalization::Full && !all.is_empty() {
         let mut reference = all[0].to_vector();
-        for _ in 0..20 {
+        for pass in 0..20 {
             let mut changed = false;
             for e in &mut all {
                 let other = e.half_turn();
@@ -197,7 +198,8 @@ pub fn efa_matrix(
                 }
             }
             reference = mean(&all);
-            if !changed {
+            // The first pass compared with the first specimen, not with the mean.
+            if pass > 0 && !changed {
                 break;
             }
         }
@@ -312,6 +314,32 @@ mod tests {
         let first = Efa::from_vector(m.row(0).unwrap()).unwrap().harmonics()[0];
         assert!((first[0] - 1.0).abs() < 1e-12);
         assert!(first[1].abs() < 1e-12 && first[2].abs() < 1e-12);
+    }
+
+    #[test]
+    fn every_specimen_is_the_half_turn_nearer_the_mean() {
+        let outline = |a2: f64, c2: f64| {
+            let coords = (0..2000).flat_map(|i| {
+                let t = TAU * f64::from(i) / 2000.0;
+                let second = (2.0 * t).cos();
+                [3.0 * t.cos() + a2 * second, 1.5 * t.sin() + c2 * second]
+            });
+            Points::new(2, coords.collect()).unwrap()
+        };
+        let outlines = [(0.3, 0.0), (0.05, 0.3), (0.05, 0.3), (0.05, -0.3)];
+        let outlines = outlines.map(|(a2, c2)| outline(a2, c2));
+        let m = efa_matrix(&outlines, 4, Normalization::Full).unwrap();
+        let rows: Vec<Efa> = (0..4)
+            .map(|i| Efa::from_vector(m.row(i).unwrap()).unwrap())
+            .collect();
+        let centre = mean(&rows);
+        for (i, e) in rows.iter().enumerate() {
+            let other = e.half_turn().to_vector();
+            assert!(
+                squared(&e.to_vector(), &centre) <= squared(&other, &centre),
+                "specimen {i}"
+            );
+        }
     }
 
     #[test]

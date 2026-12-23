@@ -11,6 +11,7 @@ const TPS: &str = include_str!("../../../crates/modan3-core/tests/fixtures/phaco
 
 pub struct Api {
     mesh: Mesh,
+    notice: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -28,10 +29,27 @@ pub struct Scores {
 }
 
 impl Api {
-    pub fn load(path: Option<&str>) -> Result<Self, String> {
+    /// A file that cannot be read gives the default mesh and a notice for the window: on
+    /// Windows nobody sees what a program prints.
+    pub fn open(path: Option<&str>) -> Result<Self, String> {
+        match (Self::load(path), path) {
+            (Err(e), Some(p)) => Ok(Self {
+                notice: Some(format!("{p}: {e}")),
+                ..Self::load(None)?
+            }),
+            (loaded, _) => loaded,
+        }
+    }
+
+    /// Why the file given at the start could not be opened.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    fn load(path: Option<&str>) -> Result<Self, String> {
         let text = match path {
             Some(p) => {
-                let bytes = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+                let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
                 String::from_utf8_lossy(&bytes).into_owned()
             }
             None => CUBE.to_owned(),
@@ -45,7 +63,7 @@ impl Api {
             .map(|v| [0, 1, 2].map(|k| (v[k] - centre[k]) / radius))
             .collect();
         let mesh = Mesh::new(vertices, mesh.triangles().to_vec()).map_err(|e| e.to_string())?;
-        Ok(Self { mesh })
+        Ok(Self { mesh, notice: None })
     }
 
     /// Little-endian: vertex count, index count, position and normal (f32) of each

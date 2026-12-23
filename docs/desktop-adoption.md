@@ -16,7 +16,7 @@ choice can be told apart from a gap.
 | 8 | Static type checking | Built into Rust | ✅ n/a |
 | 9 | Version single source + consistency test | `[workspace.package] version`; `tests/version.rs` checks the binary and CHANGELOG | ✅ |
 | 10 | Packaged-artifact smoke, signing | `release.yml` unpacks the archives and runs `--self-test` on 3 OS (prototypes); signing deferred | ✅ smoke / ⏳ signing |
-| 11 | Property-based / fuzz tests for parsers and numerics | Add `proptest` when the first file parser lands | ⏳ |
+| 11 | Property-based / fuzz tests for parsers and numerics | The TPS and OBJ parsers have example-based tests only; property tests are still missing | ⏳ |
 | 12 | File locations + installer identity | Identifiers fixed in `identity.rs` (new AppId GUID, not Modan2's); directories later | ✅ ids / ⏳ dirs |
 | 13 | Verify each gate sees what you think | Run once against known-bad input after the first CI run | ⏳ |
 

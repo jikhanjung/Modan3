@@ -1,5 +1,6 @@
 //! GUI prototype with egui (devlog P01, M0).
 //! Usage: modan3-proto-egui [mesh.obj] [--tab N] [--self-test DIR]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod scene;
 mod self_test;
@@ -21,6 +22,7 @@ fn main() -> eframe::Result {
     let mut mesh = shapes::sphere(64);
     let mut tab = 0;
     let mut self_test = None;
+    let mut notice = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--tab" {
@@ -33,12 +35,20 @@ fn main() -> eframe::Result {
                 .map_err(|e| e.to_string())
                 .and_then(|b| {
                     Mesh::from_obj(&String::from_utf8_lossy(&b)).map_err(|e| e.to_string())
+                })
+                .and_then(|m| {
+                    if scene::fits(&m) {
+                        Ok(m)
+                    } else {
+                        Err("the mesh is too large for this prototype".to_owned())
+                    }
                 });
             match loaded {
                 Ok(m) => mesh = shapes::fit(&m),
+                // Shown in the window: on Windows nobody sees what a program prints.
                 Err(e) => {
-                    eprintln!("{arg}: {e}");
-                    std::process::exit(2);
+                    notice = Some(format!("{arg}: {e}"));
+                    tab = 1;
                 }
             }
         }
@@ -62,6 +72,7 @@ fn main() -> eframe::Result {
             Ok(Box::new(App {
                 tab,
                 self_test,
+                notice,
                 outline: Outline::default(),
                 scene: scene::Scene::new(state, &mesh),
                 mesh,
@@ -117,6 +128,8 @@ impl Default for Outline {
 struct App {
     tab: usize,
     self_test: Option<self_test::SelfTest>,
+    /// Why the file given at the start could not be opened.
+    notice: Option<String>,
     outline: Outline,
     mesh: Mesh,
     scene: scene::Scene,
@@ -253,6 +266,9 @@ impl App {
         let Some(state) = frame.wgpu_render_state() else {
             return;
         };
+        if let Some(notice) = &self.notice {
+            ui.colored_label(ui.visuals().error_fg_color, notice);
+        }
         ui.horizontal(|ui| {
             ui.label(format!(
                 "삼각형 {}개, 랜드마크 {}개. 끌기: 회전, 휠: 확대, 가운데 끌기: 이동, 클릭: 랜드마크",

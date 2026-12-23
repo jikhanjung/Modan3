@@ -18,7 +18,14 @@ wall; own database with a newly designed schema and a read-only Modan2 importer.
 ## Setup still to do
 
 - Devlog P01 M0: run both prototypes on real Windows, macOS and Linux desktops
-  (`prototypes/README.md` checklist). Tauri has never run as an app yet.
+  (`prototypes/TESTING.md` checklist). So far they have run on CI machines only: no GPU, no high-DPI
+  screen, no typed Korean.
+- Property tests (`proptest`) for the TPS and OBJ parsers. OBJ polygons with more than 4 corners are
+  still split as if convex.
+- nalgebra 0.33's SVD returns wrong vectors for some rank-deficient matrices; `pca` and `procrustes`
+  avoid it. Do not use it for CVA or MANOVA without checking.
+- EFA with full normalization: where the even harmonics are weak, the half-turn choice depends on the
+  order of the specimens. Look for an order-independent reference.
 - Devlog P01 M2: missing-landmark estimation, Bookstein, CVA, MANOVA. Compare EFA with an
   independent implementation (e.g. R Momocs).
 - Devlog P01 M3: implement the schema of devlog P02.

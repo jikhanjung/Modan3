@@ -113,19 +113,23 @@ for (const input of document.querySelectorAll("input[type=range]")) {
 
 // 3D mesh ------------------------------------------------------------------
 let mesh;
+let loading;
+const meshStatus = (text) => ($("#mesh-status").textContent = text);
+async function loadMesh() {
+  meshStatus("여는 중…");
+  const data = await invoke("mesh");
+  mesh = new MeshView($("#mesh canvas"), data, (ray) => invoke("pick", ray), meshStatus);
+  $("#clear-mesh").addEventListener("click", () => mesh.clear());
+}
 async function showMesh() {
-  if (!mesh) {
-    const status = (text) => ($("#mesh-status").textContent = text);
-    try {
-      const data = await invoke("mesh");
-      mesh = new MeshView($("#mesh canvas"), data, (ray) => invoke("pick", ray), status);
-    } catch (e) {
-      status(String(e));
-      return;
-    }
-    $("#clear-mesh").addEventListener("click", () => mesh.clear());
+  try {
+    // One view only, however often the tab is clicked while a large mesh loads.
+    await (loading ??= loadMesh());
+  } catch (e) {
+    meshStatus(String(e));
+    return;
   }
-  mesh.draw();
+  if (current === "mesh") mesh.draw();
 }
 
 // Table --------------------------------------------------------------------
@@ -182,11 +186,25 @@ for (const button of document.querySelectorAll("nav button")) {
   });
 }
 addEventListener("resize", () => show[current]());
+// Moving to a screen with another scale does not always resize the window.
+function watchScale() {
+  const scale = matchMedia(`(resolution: ${devicePixelRatio}dppx)`);
+  scale.addEventListener("change", () => (show[current](), watchScale()), { once: true });
+}
+watchScale();
 show.outline();
+
+const notice = await invoke("notice");
+if (notice) {
+  $("#notice").textContent = notice;
+  $("#notice").hidden = false;
+  $("nav button[data-tab=mesh]").click();
+}
 
 // Self-test (--self-test, see src/main.rs) ---------------------------------
 async function selfTest() {
   const report = [navigator.userAgent];
+  let passed = true;
   const save = async (name, canvas) => {
     const blob = await new Promise((done) => canvas.toBlob(done));
     const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
@@ -198,46 +216,58 @@ async function selfTest() {
   };
   const check = (ok, what) => {
     report.push(`${ok ? "ok" : "FAILED"}: ${what}`);
-    return ok;
+    passed &&= Boolean(ok);
   };
-  let passed = true;
   try {
     await open("outline");
-    passed &= check(outline.derived?.drawn.length === 720, `outline, ${$("#outline-status").textContent}`);
+    check(outline.derived?.drawn.length === 720, `outline, ${$("#outline-status").textContent}`);
     await save("outline", outline.canvas);
 
     await open("mesh");
+    await showMesh();
     if (!mesh) throw new Error($("#mesh-status").textContent);
     const { gl, size } = mesh;
     const info = gl.getExtension("WEBGL_debug_renderer_info");
     report.push(`WebGL: ${gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER)}`);
+    check(mesh.canvas.width > 600 && mesh.canvas.height > 400, `canvas ${mesh.canvas.width}x${mesh.canvas.height}`);
+    const views = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    /** The colour at an offset in CSS pixels from the middle of a view. */
+    const pixel = ([i, j], offset) => {
+      const at = [i * (size[0] + GAP) + size[0] / 2, j * (size[1] + GAP) + size[1] / 2];
+      const rgba = new Uint8Array(4);
+      gl.readPixels(...at.map((v) => Math.floor((v + offset) * devicePixelRatio)), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      return rgba;
+    };
+    mesh.paint();
+    for (const view of views) {
+      const [r, g, b] = pixel(view, Math.min(...size) / 10);
+      check(r + g + b > 200, `surface in view ${view}: ${[r, g, b]}`);
+    }
     // A landmark picked in the middle of one view must show in the middle of all four.
     const point = await mesh.pick(mesh.ray(size[0] / 2, size[1] / 2));
-    passed &= check(point, `picked ${point}`);
+    check(point, `picked ${point}`);
     if (point) mesh.landmarks.push(point);
     mesh.paint();
-    for (const [i, j] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
-      const at = [i * (size[0] + GAP) + size[0] / 2, j * (size[1] + GAP) + size[1] / 2];
-      const pixel = new Uint8Array(4);
-      gl.readPixels(...at.map((v) => Math.floor(v * devicePixelRatio)), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
-      passed &= check(pixel[0] > 120 && pixel[0] > 2 * pixel[1], `view ${i},${j} pixel ${pixel}`);
+    for (const view of views) {
+      const [r, g, b] = pixel(view, 0);
+      check(r > 120 && r > 2 * g, `landmark in view ${view}: ${[r, g, b]}`);
     }
     mesh.paint();
     await save("mesh", mesh.canvas);
 
     await open("table");
-    passed &= check(body.rows.length === 300 && body.rows[0].offsetHeight > 0, "table");
+    check(body.rows.length === 300 && body.rows[0].offsetHeight > 0, "table");
 
     await open("space");
     const canvas = $("#space canvas");
     const { data } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
     let red = 0;
     for (let i = 0; i < data.length; i += 4) red += data[i] > 150 && data[i + 1] < 120;
-    passed &= check(red > 100, `shape space, ${red} marked pixels`);
+    check(red > 100, `shape space, ${red} marked pixels`);
     await save("space", canvas);
   } catch (e) {
-    passed = check(false, String(e));
+    check(false, String(e));
   }
-  await invoke("self_test_done", { passed: Boolean(passed), report: report.join("\n") });
+  await invoke("self_test_done", { passed, report: report.join("\n") });
 }
 if (await invoke("self_test")) selfTest();

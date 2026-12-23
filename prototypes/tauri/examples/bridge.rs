@@ -12,7 +12,18 @@ fn call(api: &Api, request: &Value) -> Result<Value, String> {
     let bad = |e: serde_json::Error| e.to_string();
     match request["cmd"].as_str() {
         Some("mesh") => Ok(json!(api.mesh())),
-        Some("self_test") => Ok(json!(false)),
+        // MODAN3_SELF_TEST=1 runs the page's self-test, which reports to stderr.
+        Some("self_test") => Ok(json!(std::env::var_os("MODAN3_SELF_TEST").is_some())),
+        Some("self_test_save") => Ok(Value::Null),
+        Some("self_test_done") => {
+            eprintln!(
+                "{}\npassed: {}",
+                args["report"].as_str().unwrap_or(""),
+                args["passed"]
+            );
+            Ok(Value::Null)
+        }
+        Some("notice") => Ok(json!(api.notice())),
         Some("scores") => serde_json::to_value(api.scores()?).map_err(bad),
         Some("pick") => Ok(json!(api.pick(
             serde_json::from_value(get("origin")).map_err(bad)?,
@@ -29,7 +40,7 @@ fn call(api: &Api, request: &Value) -> Result<Value, String> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let api = Api::load(std::env::args().nth(1).as_deref())?;
+    let api = Api::open(std::env::args().nth(1).as_deref())?;
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
         let reply = match call(&api, &serde_json::from_str(&line?)?) {

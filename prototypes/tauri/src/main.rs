@@ -14,6 +14,11 @@ fn mesh(api: State<'_, Api>) -> tauri::ipc::Response {
 }
 
 #[tauri::command]
+fn notice(api: State<'_, Api>) -> Option<&str> {
+    api.inner().notice()
+}
+
+#[tauri::command]
 fn pick(api: State<'_, Api>, origin: [f64; 3], direction: [f64; 3]) -> Option<[f64; 3]> {
     api.pick(origin, direction)
 }
@@ -76,7 +81,7 @@ fn main() {
             path = Some(arg);
         }
     }
-    let api = match Api::load(path.as_deref()) {
+    let api = match Api::open(path.as_deref()) {
         Ok(api) => api,
         Err(e) => {
             eprintln!("{e}");
@@ -88,6 +93,7 @@ fn main() {
         .manage(SelfTest(test))
         .invoke_handler(tauri::generate_handler![
             mesh,
+            notice,
             pick,
             outline,
             scores,

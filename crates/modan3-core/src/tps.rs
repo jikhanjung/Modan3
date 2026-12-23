@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::shape::Points;
+use crate::text::lines;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TpsSpecimen {
@@ -19,14 +20,15 @@ pub struct TpsSpecimen {
 /// (`LM=0`, an outline) is kept, specimens sharing an ID are all kept, and a count
 /// that does not match its header is an error rather than silently wrong data.
 ///
+/// `OUTLINES=` is read like `CURVES=`; outlines stored as chain codes are refused.
+///
 /// Coordinates are returned as written, including the `-999` missing marker.
 pub fn parse(text: &str) -> Result<Vec<TpsSpecimen>> {
     let mut out = Vec::new();
     let mut current: Option<Draft> = None;
     let mut dim = None;
     let mut last_line = 0;
-    for (i, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
-        let number = i + 1;
+    for (number, raw) in lines(text) {
         last_line = number;
         let line = raw.trim();
         if line.is_empty() || line.starts_with(['#', '"', '\'']) {
@@ -136,7 +138,12 @@ impl Draft {
                 self.scale =
                     Some(scale.ok_or_else(|| Error::parse(number, "SCALE is not a number"))?);
             }
-            "CURVES" => self.curves_left = parse_count(value, number)?,
+            "CURVES" | "OUTLINES" => {
+                self.curves_left = self.curves_left.saturating_add(parse_count(value, number)?);
+            }
+            "CHC" => {
+                return Err(Error::parse(number, "chain codes (CHC=) are not supported"));
+            }
             "POINTS" => {
                 if self.curves_left == 0 {
                     return Err(Error::parse(number, "more curves than CURVES= announced"));
@@ -220,6 +227,19 @@ mod tests {
         let s = parse("LM=0\nCURVES=1\nPOINTS=3\n0 0\n1 0\n0 1\nID=x\n").unwrap();
         assert!(s[0].landmarks.is_empty());
         assert_eq!(s[0].curves[0].len(), 3);
+    }
+
+    #[test]
+    fn reads_outlines_and_old_line_endings() {
+        let text = "LM=0\nOUTLINES=1\nPOINTS=3\n0 0\n1 0\n0 1\nID=x\n";
+        let expected = parse(&text.replace("OUTLINES", "CURVES")).unwrap();
+        assert_eq!(parse(text).unwrap(), expected);
+        assert_eq!(parse(&text.replace('\n', "\r")).unwrap(), expected);
+        assert_eq!(parse(&text.replace('\n', "\r\n")).unwrap(), expected);
+        let both = "LM=0\nCURVES=1\nPOINTS=1\n0 0\nOUTLINES=1\nPOINTS=1\n1 1\n";
+        assert_eq!(parse(both).unwrap()[0].curves.len(), 2);
+        let chain = parse("LM=0\nOUTLINES=1\nCHC=5\n312 481 1.0 1.0 0 0 1 2 3 -1\n");
+        assert!(chain.unwrap_err().to_string().contains("CHC"));
     }
 
     #[test]

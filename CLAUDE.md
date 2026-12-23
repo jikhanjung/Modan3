@@ -53,8 +53,9 @@ to Rust here, and what is deliberately not done, is in `docs/desktop-adoption.md
 
 ## Push and release
 
-The user pushes and releases, or asks a session to. To release: bump the version, move the
-CHANGELOG `[Unreleased]` notes into its section, push a `release/<version>` branch
+The user pushes and releases, or asks a session to. To release: bump the version, run
+`cargo update -p modan3-core` in `prototypes/egui` and `prototypes/tauri` (their lockfiles record
+it), move the CHANGELOG `[Unreleased]` notes into its section, push a `release/<version>` branch
 (`.github/workflows/release.yml` builds and starts everything without publishing), then push the
 annotated tag `v<version>`, which publishes; a version with `-` becomes a pre-release. For now it
 ships the two GUI prototypes (`prototypes/package.sh`). Installers (Windows, macOS, AppImage) come
