@@ -11,11 +11,13 @@ devlog.
 
 Layout:
 
-- `crates/modan3-core/`: data model, file formats, analyses. **No GUI dependency, ever**, so
-  everything here is tested headless on all three OSes.
+- `crates/modan3-core/`: data model, storage (`library/`, SQLite), file formats, analyses. **No GUI
+  dependency, ever**, so everything here is tested headless on all three OSes.
 - `crates/modan3/`: the desktop binary. Today it only answers `--version`.
 - `prototypes/`: egui and Tauri side by side until one hits a wall (devlog P01 §0). Separate
   workspaces, so their dependencies and Rust version do not touch the main one. Logic goes in core.
+  `prototypes/demo` makes the invented specimens that both show.
+- `docs/design.md`: how screens look and behave. Follow it when changing the GUI.
 - `devlog/`, `docs/`, `TODOs.md`, `CHANGELOG.md`.
 
 ## Guides

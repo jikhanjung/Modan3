@@ -1,0 +1,16 @@
+[package]
+name = "modan3-demo"
+description = "Invented specimens for the GUI prototypes: picture, mesh, landmarks and curves of one model trilobite."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+modan3-core = { path = "../../crates/modan3-core" }
+
+[lints.rust]
+unsafe_code = "forbid"

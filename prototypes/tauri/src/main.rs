@@ -5,41 +5,60 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use modan3_proto_tauri::{Api, Outline, Scores};
+use modan3_proto_tauri::{Api, Derived, Draft, Overview, Plot, PlotRequest, Shape, ShapeRequest};
 use tauri::State;
+use tauri::ipc::Response;
 
 #[tauri::command]
-fn mesh(api: State<'_, Api>) -> tauri::ipc::Response {
-    tauri::ipc::Response::new(api.mesh())
+fn overview(api: State<'_, Api>) -> Overview<'_> {
+    api.inner().overview()
 }
 
 #[tauri::command]
-fn notice(api: State<'_, Api>) -> Option<&str> {
-    api.inner().notice()
+fn derive(api: State<'_, Api>, draft: Draft) -> Result<Derived, String> {
+    api.derive(draft)
 }
 
 #[tauri::command]
-fn pick(api: State<'_, Api>, origin: [f64; 3], direction: [f64; 3]) -> Option<[f64; 3]> {
-    api.pick(origin, direction)
+fn plot(api: State<'_, Api>, request: PlotRequest) -> Result<Plot, String> {
+    api.plot(request)
 }
 
 #[tauri::command]
-fn outline(
+fn shape(api: State<'_, Api>, request: ShapeRequest) -> Result<Shape, String> {
+    api.shape(request)
+}
+
+// The slow ones run beside the window's own thread.
+
+#[tauri::command(async)]
+fn picture(
     api: State<'_, Api>,
-    points: Vec<f64>,
-    semi: usize,
-    harmonics: usize,
-) -> Result<Outline, String> {
-    api.outline(points, semi, harmonics)
+    photo: usize,
+    factor: f64,
+    size: [usize; 2],
+    cut: bool,
+) -> Result<Response, String> {
+    api.picture(photo, factor, size, cut).map(Response::new)
 }
 
-#[tauri::command]
-fn scores(api: State<'_, Api>) -> Result<Scores, String> {
-    api.scores()
+#[tauri::command(async)]
+fn mesh(api: State<'_, Api>, scan: usize) -> Result<Response, String> {
+    api.mesh(scan).map(Response::new)
 }
 
-/// `--self-test DIR`: ui/main.js goes through the tabs, saves the canvases to DIR and
-/// reports. The release workflow runs it on the packaged programs.
+#[tauri::command(async)]
+fn pick(
+    api: State<'_, Api>,
+    scan: usize,
+    origin: [f64; 3],
+    direction: [f64; 3],
+) -> Option<[f64; 3]> {
+    api.pick(scan, origin, direction)
+}
+
+/// `--self-test DIR`: ui/self_test.js goes through the screens, saves what was drawn to DIR
+/// and reports. The release workflow runs it on the packaged programs.
 struct SelfTest(Option<PathBuf>);
 
 #[tauri::command]
@@ -92,11 +111,13 @@ fn main() {
         .manage(api)
         .manage(SelfTest(test))
         .invoke_handler(tauri::generate_handler![
+            overview,
+            derive,
+            plot,
+            shape,
+            picture,
             mesh,
-            notice,
             pick,
-            outline,
-            scores,
             self_test,
             self_test_save,
             self_test_done

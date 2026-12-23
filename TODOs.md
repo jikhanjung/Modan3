@@ -28,11 +28,19 @@ wall; own database with a newly designed schema and a read-only Modan2 importer.
   order of the specimens. Look for an order-independent reference.
 - Devlog P01 M2: missing-landmark estimation, Bookstein, CVA, MANOVA. Compare EFA with an
   independent implementation (e.g. R Momocs).
-- Devlog P01 M3: implement the schema of devlog P02.
+- Devlog P01 M3, what is left after devlog 004: backup and restore of a whole library, settings and
+  file locations, reduced working copies of large pictures, moving specimens between datasets, a
+  command that removes files no specimen refers to (left when the program is killed during an import).
+- Warn when a semi-landmark lies almost on a landmark (an odd number on a symmetrical edge with a landmark
+  at its middle): two points that close fold the deformation grid. Found with the demo data.
+- Import a real, long-used Modan2 library. So far only small ones made with Modan2's code have been read.
+- The tables that refer to specimens (`sqlite_sequence`): a later migration that rebuilds a table with
+  `AUTOINCREMENT` must carry its counter over (comment in `schema.sql`).
 - Branch protection on `main` requiring the `test` workflow, once CI is green.
 - File locations (desktop/file-locations.md): config/data/log directories via the `directories`
   crate with the vendor segment joined manually, once there is something to store.
 - Installers (Windows per-user installer, macOS DMG, Linux AppImage) with the GUI; releases for now
   carry plain archives of the prototypes. The AppImage must bundle `libxkbcommon-x11`.
-- Before a public release: third-party licence texts for the crates in the binaries, and
-  permission to ship the Phacops data that the prototypes embed.
+- Before a public release: third-party licence texts for the crates in the binaries. The redesigned
+  prototypes no longer embed the Phacops data, but the published `v0.0.1-alpha.1` does; permission is
+  still open for that one.

@@ -6,6 +6,22 @@ convention: breaking changes bump MINOR.
 
 ## [Unreleased]
 
+### Added
+
+- Library storage in the core: datasets, definitions of landmarks, curves and variables, specimens,
+  attached pictures and 3D models, saved analyses, in SQLite with the files next to it. Several
+  steps can be made one that happens completely or not at all.
+- Import of Modan2 libraries of any age. The original is only read; files that cannot be read are
+  left out and reported.
+- Thin-plate splines and deformation grids; convex hulls and confidence ellipses for plots.
+
+### Changed
+
+- The two prototypes have been redesigned (`docs/design.md`): a contact sheet of the specimens, a
+  landmark screen for photographs and 3D models with a loupe, and a shape space that bends the
+  photograph to any place in the plot. Light and dark theme. They show invented trilobites; still
+  nothing is saved.
+
 ## [0.0.1-alpha.1] - 2026-12-23
 
 A test build for choosing the GUI toolkit, not an application to work with. The archives hold the
