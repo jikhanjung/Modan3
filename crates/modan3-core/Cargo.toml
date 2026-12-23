@@ -11,3 +11,4 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+nalgebra = { version = "0.33", default-features = false, features = ["std"] }

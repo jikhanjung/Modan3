@@ -1,5 +1,7 @@
 # build output
 /target/
+/prototypes/*/target/
+/prototypes/tauri/gen/
 /dist/
 # secrets
 .env

@@ -15,7 +15,7 @@ choice can be told apart from a gap.
 | 7 | Coverage gate | Not yet (solo scale: measure later, maybe don't gate) | ⚪ deliberately later |
 | 8 | Static type checking | Built into Rust | ✅ n/a |
 | 9 | Version single source + consistency test | `[workspace.package] version`; `tests/version.rs` checks the binary and CHANGELOG | ✅ |
-| 10 | Packaged-artifact smoke, signing | With the GUI and packaging | ⏳ |
+| 10 | Packaged-artifact smoke, signing | `release.yml` unpacks the archives and runs `--self-test` on 3 OS (prototypes); signing deferred | ✅ smoke / ⏳ signing |
 | 11 | Property-based / fuzz tests for parsers and numerics | Add `proptest` when the first file parser lands | ⏳ |
 | 12 | File locations + installer identity | Identifiers fixed in `identity.rs` (new AppId GUID, not Modan2's); directories later | ✅ ids / ⏳ dirs |
 | 13 | Verify each gate sees what you think | Run once against known-bad input after the first CI run | ⏳ |
@@ -24,4 +24,4 @@ choice can be told apart from a gap.
 
 - Code signing / notarization: deferred until there are outside users.
 - Dependabot / Renovate: not for now (commit-to-main, noisy).
-- Per-push packaging builds: will be `workflow_dispatch` or tag-only.
+- Per-push packaging builds: `release.yml` runs on `release/**` branches and `v*` tags only.

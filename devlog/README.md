@@ -9,3 +9,7 @@ plans. `author` is the lower-case account name, `title` English snake_case, numb
 ## Index
 
 - [20261223_jikhanjung_001_repo_setup.md](20261223_jikhanjung_001_repo_setup.md): repository created, skeleton per the desktop guidelines
+- [20261223_jikhanjung_P01_feature_inventory_and_milestones.md](20261223_jikhanjung_P01_feature_inventory_and_milestones.md): plan: user decisions, Modan2 feature inventory, milestones M0–M7
+- [20261223_jikhanjung_P02_database_schema.md](20261223_jikhanjung_P02_database_schema.md): new database schema, not implemented yet
+- [20261223_jikhanjung_002_core_fast_track_and_prototypes.md](20261223_jikhanjung_002_core_fast_track_and_prototypes.md): landmarks, semi-landmarks, EFA and PCA in core; egui and Tauri prototypes
+- [20261223_jikhanjung_003_first_prerelease.md](20261223_jikhanjung_003_first_prerelease.md): v0.0.1-alpha.1, release workflow, self-tests of the packaged prototypes

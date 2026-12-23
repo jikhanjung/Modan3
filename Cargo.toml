@@ -1,11 +1,13 @@
 [workspace]
 resolver = "3"
 members = ["crates/modan3-core", "crates/modan3"]
+# GUI prototypes have their own lockfiles and a newer Rust (devlog P01 §0).
+exclude = ["prototypes"]
 
 [workspace.package]
 # The one place the version lives (desktop/packaging-release.md §5).
 # crates/modan3/tests/version.rs checks that CHANGELOG.md has a section for it.
-version = "0.0.1"
+version = "0.0.1-alpha.1"
 edition = "2024"
 # Minimum supported Rust version; CI builds with it as well as with the pinned toolchain.
 rust-version = "1.85"

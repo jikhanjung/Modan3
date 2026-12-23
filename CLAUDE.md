@@ -14,6 +14,8 @@ Layout:
 - `crates/modan3-core/`: data model, file formats, analyses. **No GUI dependency, ever**, so
   everything here is tested headless on all three OSes.
 - `crates/modan3/`: the desktop binary. Today it only answers `--version`.
+- `prototypes/`: egui and Tauri side by side until one hits a wall (devlog P01 §0). Separate
+  workspaces, so their dependencies and Rust version do not touch the main one. Logic goes in core.
 - `devlog/`, `docs/`, `TODOs.md`, `CHANGELOG.md`.
 
 ## Guides
@@ -51,5 +53,9 @@ to Rust here, and what is deliberately not done, is in `docs/desktop-adoption.md
 
 ## Push and release
 
-The user pushes and releases, or asks a session to. No release workflow exists yet; packaging
-(Windows installer, macOS bundle, Linux AppImage) is added with the GUI.
+The user pushes and releases, or asks a session to. To release: bump the version, move the
+CHANGELOG `[Unreleased]` notes into its section, push a `release/<version>` branch
+(`.github/workflows/release.yml` builds and starts everything without publishing), then push the
+annotated tag `v<version>`, which publishes; a version with `-` becomes a pre-release. For now it
+ships the two GUI prototypes (`prototypes/package.sh`). Installers (Windows, macOS, AppImage) come
+with the GUI.
