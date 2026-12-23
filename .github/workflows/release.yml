@@ -1,0 +1,110 @@
+# Tag v* : check, test, build on 3 OS, publish (desktop/packaging-release.md §6).
+# Branch release/** : the same without publishing, to build before tagging (desktop/ci.md §9).
+# What ships for now is the two GUI prototypes; the application has no GUI yet.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["release/**"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        name: Version, tag and release notes agree
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          [ -n "$version" ] || { echo "::error::no version in Cargo.toml"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml ($version)"
+            exit 1
+          fi
+          .github/release-notes.sh "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: verify-version
+    uses: ./.github/workflows/test.yml
+
+  build:
+    needs: verify-version
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # The Linux binary needs the glibc of the machine that built it, or newer.
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libwebkit2gtk-4.1-dev libxkbcommon-x11-0 \
+            mesa-vulkan-drivers xvfb fonts-noto-cjk
+      - name: Build and pack
+        run: prototypes/package.sh "${{ needs.verify-version.outputs.version }}" dist
+      - name: Run the packed programs
+        timeout-minutes: 10
+        run: |
+          run=()
+          [ "$RUNNER_OS" != Linux ] || run=(xvfb-run -a -s "-screen 0 1280x900x24")
+          "${run[@]}" prototypes/smoke.sh dist/Modan3-* screens
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screens-${{ matrix.os }}
+          path: screens/
+          retention-days: 3
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.os }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [verify-version, test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.verify-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        run: |
+          set -euo pipefail
+          .github/release-notes.sh "$VERSION" > notes.md
+          cd dist
+          files=(Modan3-*)
+          [ ${#files[@]} -eq 3 ] || { echo "::error::expected 3 archives: ${files[*]}"; exit 1; }
+          sha256sum "${files[@]}" | tee SHA256SUMS.txt
+          kind=(--latest)
+          case $VERSION in *-*) kind=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" --verify-tag "${kind[@]}" \
+            --title "Modan3 $GITHUB_REF_NAME" --notes-file ../notes.md "${files[@]}" SHA256SUMS.txt
