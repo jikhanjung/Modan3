@@ -35,7 +35,7 @@ fn changelog_has_section_for_current_version() {
 #[test]
 fn lockfiles_of_the_prototypes_have_the_current_version() {
     let prototypes = concat!(env!("CARGO_MANIFEST_DIR"), "/../../prototypes");
-    for name in ["egui", "study", "tauri"] {
+    for name in ["demo", "egui", "study", "tauri"] {
         let path = format!("{prototypes}/{name}/Cargo.lock");
         let lock =
             std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("could not read {path}: {e}"));

@@ -58,8 +58,8 @@ to Rust here, and what is deliberately not done, is in `docs/desktop-adoption.md
 ## Push and release
 
 The user pushes and releases, or asks a session to. To release: bump the version, run
-`cargo update -p modan3-core` in `prototypes/egui`, `prototypes/study` and `prototypes/tauri`
-(their lockfiles record it; a test checks them), move the CHANGELOG `[Unreleased]` notes into its
+`cargo update -p modan3-core` in each folder of `prototypes` that has a `Cargo.lock` (it records the
+version; a test checks them), move the CHANGELOG `[Unreleased]` notes into its
 section, push a `release/<version>` branch (`.github/workflows/release.yml` builds and starts
 everything without publishing), then push the annotated tag `v<version>`, which publishes; a
 version with `-` becomes a pre-release. For now it ships the two GUI prototypes
