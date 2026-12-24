@@ -7,14 +7,17 @@ pub mod curve;
 pub mod efa;
 pub mod error;
 pub mod identity;
+pub mod library;
 pub mod mesh;
 pub mod pca;
+pub mod plot;
 pub mod procrustes;
 pub mod shape;
 #[cfg(test)]
 mod testing;
 mod text;
 pub mod tps;
+pub mod warp;
 
 pub use error::{Error, Result};
 

@@ -6,7 +6,7 @@ choice can be told apart from a gap.
 
 | # | Guideline item | In Modan3 | Status |
 |---|---|---|---|
-| 1 | Cross-platform CI matrix + headless smoke | `test.yml`: {ubuntu, windows, macos} × {MSRV 1.85, pinned 1.100.1}; runs `modan3 --version` | ✅ |
+| 1 | Cross-platform CI matrix + headless smoke | `test.yml`: {ubuntu, windows, macos} × {MSRV 1.89, pinned 1.100.1}; runs `modan3 --version` | ✅ |
 | 2 | Lint + tests gating | No `continue-on-error`; clippy `-D warnings`. Branch protection after CI is green | ⏳ protection |
 | 3 | One linter/formatter, version-pinned | rustfmt + clippy, pinned by `rust-toolchain.toml` (one place, used locally and in CI) | ✅ |
 | 4 | `filterwarnings = error` | Rust equivalent: warnings are errors in CI (`-D warnings`) | ✅ |

@@ -23,6 +23,7 @@ stage=$(mktemp -d)/$name
 mkdir -p "$stage"
 cp TESTING.md "$stage/README.txt"
 cp ../LICENSE "$stage/LICENSE.txt"
+cp fonts/OFL.txt "$stage/LICENSE-IBM-Plex.txt"
 
 # An ad-hoc signature, not a notarized one: Apple silicon refuses to run unsigned code.
 mac_app() { # APP BINARY...

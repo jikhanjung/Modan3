@@ -88,12 +88,13 @@ impl Efa {
 
     /// Reads coefficients back from a shape vector, e.g. a point in PCA space.
     pub fn from_vector(vector: &[f64]) -> Result<Self> {
-        let chunks = vector.chunks_exact(4);
-        if vector.is_empty() || !chunks.remainder().is_empty() {
+        let (harmonics, rest) = vector.as_chunks::<4>();
+        if harmonics.is_empty() || !rest.is_empty() {
             return Err(Error::invalid("the vector is not a set of harmonics"));
         }
-        let harmonics = chunks.map(|c| [c[0], c[1], c[2], c[3]]).collect();
-        Ok(Self { harmonics })
+        Ok(Self {
+            harmonics: harmonics.to_vec(),
+        })
     }
 
     pub fn harmonics(&self) -> &[[f64; 4]] {

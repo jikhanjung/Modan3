@@ -11,10 +11,9 @@ publish = false
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 eframe = "0.38"
-egui_extras = "0.38"
-egui_plot = "0.39"
 glam = { version = "0.34", features = ["bytemuck"] }
 modan3-core = { path = "../../crates/modan3-core" }
+modan3-demo = { path = "../demo" }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -3,6 +3,10 @@
 use crate::error::{Error, Result};
 use crate::shape::Points;
 
+/// More semi-landmarks than any curve needs. A larger number is a mistake or a damaged
+/// file, and would only exhaust the memory.
+pub const MAX_SEMI_LANDMARKS: usize = 10_000;
+
 /// Resamples a traced polyline to `n` points equally spaced along its length.
 ///
 /// An open curve keeps both ends. A closed one joins its last point to its first
@@ -11,9 +15,7 @@ pub fn resample(trace: &Points, n: usize, closed: bool) -> Result<Points> {
     if trace.len() < 2 {
         return Err(Error::invalid("a curve needs at least 2 traced points"));
     }
-    if n < 2 {
-        return Err(Error::invalid("a curve needs at least 2 semi-landmarks"));
-    }
+    check_count(n)?;
     let mut points: Vec<&[f64]> = trace.iter().collect();
     if closed {
         points.push(points[0]);
@@ -49,6 +51,16 @@ pub fn resample(trace: &Points, n: usize, closed: bool) -> Result<Points> {
         );
     }
     Points::new(trace.dim(), out)
+}
+
+pub(crate) fn check_count(n: usize) -> Result<()> {
+    if (2..=MAX_SEMI_LANDMARKS).contains(&n) {
+        Ok(())
+    } else {
+        Err(Error::invalid(format!(
+            "a curve needs from 2 to {MAX_SEMI_LANDMARKS} semi-landmarks"
+        )))
+    }
 }
 
 /// One curve of a specimen together with the dataset-wide semi-landmark count.
@@ -104,6 +116,13 @@ mod tests {
         let p = Points::new(2, vec![0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 2.0, 0.0]).unwrap();
         let r = resample(&p, 3, false).unwrap();
         assert_eq!(r.coords(), &[0.0, 0.0, 1.0, 0.0, 2.0, 0.0]);
+    }
+
+    #[test]
+    fn an_absurd_number_of_points_is_refused() {
+        for n in [0, 1, MAX_SEMI_LANDMARKS + 1, usize::MAX] {
+            assert!(resample(&square(), n, false).is_err());
+        }
     }
 
     #[test]
