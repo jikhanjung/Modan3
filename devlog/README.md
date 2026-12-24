@@ -16,3 +16,4 @@ plans. `author` is the lower-case account name, `title` English snake_case, numb
 - [20261224_jikhanjung_004_library_storage.md](20261224_jikhanjung_004_library_storage.md): library storage and the Modan2 importer (P02 implemented)
 - [20261224_jikhanjung_005_design.md](20261224_jikhanjung_005_design.md): design reviewed as a whole, `docs/design.md`, both prototypes rebuilt to it
 - [20261224_jikhanjung_006_egui_window_on_windows.md](20261224_jikhanjung_006_egui_window_on_windows.md): first run on a real desktop: egui did not open on Windows 11; Direct3D 12 first, failures are shown
+- [20261224_jikhanjung_007_real_modan2_libraries.md](20261224_jikhanjung_007_real_modan2_libraries.md): both prototypes open real Modan2 libraries; the importer compared with an original; repository made public

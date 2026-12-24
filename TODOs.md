@@ -13,14 +13,14 @@ wall; own database with a newly designed schema and a read-only Modan2 importer.
 - **3D visualization** (the expected hard part): OBJ/PLY mesh display with landmarks on the
   surface, picking, rotation. Options: wgpu directly, three-d, Bevy (heavy), kiss3d. Decide
   together with the GUI toolkit so the 3D view embeds in it.
-- **Visibility:** created private (2026-12-23). Modan2 is public; make public when ready.
 
 ## Setup still to do
 
 - Devlog P01 M0: run both prototypes on real Windows, macOS and Linux desktops
-  (`prototypes/TESTING.md` checklist). On the user's Windows 11 the Tauri one of alpha.1 opened and the
-  egui one did not (devlog 006; whether the fix helps there is open). Not tried yet: macOS and Linux
-  desktops, a high-DPI screen, typed Korean.
+  (`prototypes/TESTING.md` checklist). Both open on the user's Windows 11 since alpha.2 (devlog 006).
+  Not reported yet: macOS and Linux desktops, a high-DPI screen, typed Korean, the file dialog of
+  "Modan2 자료 열기…", large models on a real graphics card.
+- Tauri prototype: the first look at the shape space takes 0.15 to 0.2 s, a little over the goal of 0.15 s.
 - egui prototype: when eframe moves to wgpu 31, whose Vulkan no longer crashes in older Intel drivers on
   Windows, look again at the order in `prototypes/egui/src/start.rs` (devlog 006).
 - Property tests (`proptest`) for the TPS and OBJ parsers. OBJ polygons with more than 4 corners are
@@ -37,7 +37,14 @@ wall; own database with a newly designed schema and a read-only Modan2 importer.
   command that removes files no specimen refers to (left when the program is killed during an import).
 - Warn when a semi-landmark lies almost on a landmark (an odd number on a symmetrical edge with a landmark
   at its middle): two points that close fold the deformation grid. Found with the demo data.
-- Import a real, long-used Modan2 library. So far only small ones made with Modan2's code have been read.
+- Results that Modan2 has saved are counted but not taken over. Decide whether to show them, to compute
+  them again, or to say so when a library is imported.
+- Specimens with a missing landmark: Modan2 estimates it, Modan3 leaves the specimen out, so the components
+  of such a set differ (devlog 007). Goes with missing-landmark estimation (M2).
+- `data` of a long-used Modan2 holds files that no specimen refers to. The import leaves them out
+  silently; the real importer should say how many.
+- Messages of the core are English. Warnings of an import are data now (`ImportWarning`); errors (`Error`)
+  are still told apart by their text in `prototypes/study/src/shelf.rs`. Give them kinds before the real GUI.
 - The tables that refer to specimens (`sqlite_sequence`): a later migration that rebuilds a table with
   `AUTOINCREMENT` must carry its counter over (comment in `schema.sql`).
 - Branch protection on `main` requiring the `test` workflow, once CI is green.
@@ -45,6 +52,7 @@ wall; own database with a newly designed schema and a read-only Modan2 importer.
   crate with the vendor segment joined manually, once there is something to store.
 - Installers (Windows per-user installer, macOS DMG, Linux AppImage) with the GUI; releases for now
   carry plain archives of the prototypes. The AppImage must bundle `libxkbcommon-x11`.
-- Before a public release: third-party licence texts for the crates in the binaries. The redesigned
-  prototypes no longer embed the Phacops data, but the published `v0.0.1-alpha.1` does; permission is
-  still open for that one.
+- Third-party licence texts for the crates in the binaries, soon: the repository is public since
+  2026-12-24, and with it the archives of both pre-releases, which lack them.
+- The Phacops coordinates in `tests/fixtures` (and in the programs of `v0.0.1-alpha.1`) are the same file as in
+  the public Modan2 repository. Ask whoever measured them whether that is all right, for both.

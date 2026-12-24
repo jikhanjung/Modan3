@@ -12,6 +12,7 @@
 mod analysis;
 mod attachment;
 mod dataset;
+mod import_warning;
 mod modan2;
 mod specimen;
 
@@ -29,6 +30,7 @@ use crate::identity::APP_NAME;
 pub use analysis::{Analysis, AnalysisSummary, NewAnalysis, Source, StoredSource};
 pub use attachment::{Attachment, AttachmentKind, NewImage};
 pub use dataset::{CurveDef, Dataset, LandmarkDef, Variable};
+pub use import_warning::{Dangling, ImportProblem, ImportWarning};
 pub use modan2::ImportReport;
 pub use specimen::{LandmarkValue, Overview, Specimen, Trace};
 

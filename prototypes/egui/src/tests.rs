@@ -1,26 +1,41 @@
 //! The window without a window: pointer and keyboard as events, and what they change.
 
+use std::path::{Path, PathBuf};
+
 use eframe::egui::{
     self, Event, ImeEvent, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect,
     Shape, TouchPhase, Vec2, vec2,
 };
 
+use modan3_core::library::{LandmarkValue, Library, Trace};
+use modan3_study::{Mark, Model, Shelf, points};
+
 use crate::draw::Map;
-use crate::state::{OUTLINE, PHOTOS, SCANS, Screen, Tool};
+use crate::state::{Marks as _, Screen, Tool};
 use crate::{App, Options};
 
-struct Desk {
+/// Where the invented sets are if nothing else is open.
+const PHOTOS: usize = 1;
+const SCANS: usize = 2;
+/// The closed curve.
+const OUTLINE: usize = 2;
+
+pub struct Desk {
     ctx: egui::Context,
-    app: App,
-    size: Vec2,
+    pub app: App,
+    pub size: Vec2,
     time: f64,
     shapes: Vec<egui::epaint::ClippedShape>,
 }
 
 impl Desk {
     fn new(screen: Screen) -> Self {
+        Self::with(screen, Options::default())
+    }
+
+    pub fn with(screen: Screen, options: Options) -> Self {
         let ctx = egui::Context::default();
-        let mut app = App::new(&ctx, Options::default(), None);
+        let mut app = App::new(&ctx, options, None);
         app.state.screen = screen;
         let mut desk = Self {
             ctx,
@@ -48,7 +63,7 @@ impl Desk {
         out.drop_without_applying_deltas();
     }
 
-    fn frames(&mut self, count: usize) {
+    pub fn frames(&mut self, count: usize) {
         for _ in 0..count {
             self.frame(Vec::new());
         }
@@ -63,7 +78,7 @@ impl Desk {
         }]);
     }
 
-    fn click(&mut self, at: Pos2) {
+    pub fn click(&mut self, at: Pos2) {
         // Not a double click with the one before.
         self.time += 1.0;
         self.frame(vec![Event::PointerMoved(at)]);
@@ -114,20 +129,66 @@ impl Desk {
         panic!("{name} never came");
     }
 
+    /// That every word can be read: none is cut off at a side or lies on another.
+    pub fn check_words(&self) {
+        let (screen, size) = (self.app.state.screen, self.size);
+        let set = &self.app.state.set().name;
+        let place_of = format!("{set} at {size:?} on {screen:?}");
+        let mut written: Vec<(&str, Rect)> = Vec::new();
+        for clipped in &self.shapes {
+            let Shape::Text(text) = &clipped.shape else {
+                continue;
+            };
+            let seen = clipped.clip_rect;
+            let words = text.galley.text();
+            for row in &text.galley.rows {
+                let from = text.pos + row.pos.to_vec2();
+                let place = row.visuals.mesh_bounds.translate(from.to_vec2());
+                let cut = place.left() < seen.left() - 0.5 || place.right() > seen.right() + 0.5;
+                assert!(!cut, "{words:?} is cut off in {place_of}");
+                let place = place.intersect(seen).shrink(1.0);
+                if !place.is_positive() {
+                    continue;
+                }
+                let over = (written.iter()).find(|w| w.0 != words && w.1.intersects(place));
+                assert!(over.is_none(), "{words:?} on {over:?} in {place_of}");
+                written.push((words, place));
+            }
+        }
+    }
+
+    /// Until a library that is being opened is there, or is not.
+    pub fn wait_for_library(&mut self) {
+        for _ in 0..600 {
+            self.frames(1);
+            if !self.app.import.running() {
+                // What it brought is drawn from the next frame on.
+                self.frames(2);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the library was never opened");
+    }
+
     /// Where something was drawn in the last frame.
-    fn at(&self, name: &str) -> Pos2 {
+    pub fn at(&self, name: &str) -> Pos2 {
         let rect = self.app.seen.get(name);
         rect.unwrap_or_else(|| panic!("{name} is not on the screen"))
             .center()
     }
 
-    /// Whether these words are in the window.
-    fn says(&self, words: &str) -> bool {
-        let mut texts = self.shapes.iter().filter_map(|s| match &s.shape {
-            Shape::Text(text) => Some(text),
+    /// All that is written in the window.
+    fn texts(&self) -> impl Iterator<Item = &str> {
+        self.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Text(text) => Some(text.galley.text()),
             _ => None,
-        });
-        texts.any(|t| t.galley.text().contains(words))
+        })
+    }
+
+    /// Whether these words are in the window.
+    pub fn says(&self, words: &str) -> bool {
+        self.texts().any(|t| t.contains(words))
     }
 
     fn map(&self) -> Map {
@@ -136,10 +197,94 @@ impl Desk {
     }
 
     fn mark(&self, m: usize) -> [f64; 3] {
-        self.app.state.item().work.marks[m]
-            .at
+        self.app.state.item().landmarks[m]
+            .at()
             .expect("it is placed")
     }
+}
+
+/// A folder of a test. It goes with the test.
+pub struct Folder(PathBuf);
+
+impl Folder {
+    pub fn new(name: &str) -> Self {
+        let name = format!("modan3-egui-test-{}-{name}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&folder).expect("a directory for the test");
+        Self(folder)
+    }
+
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    /// Options as if a library was given that is copied into this folder.
+    pub fn options(&self, database: &Path) -> Options {
+        Options {
+            shelf: Some(Shelf::at(self.file("shelf"))),
+            database: Some(database.to_owned()),
+            ..Options::default()
+        }
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A small library that Modan2 made: photographs, models, and a set without either.
+pub fn modan2_library() -> PathBuf {
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/modan3-core");
+    core.join("tests/fixtures/modan2_library/Modan2.db")
+}
+
+/// A desk with a set of seven specimens that differ in many directions, as the program keeps it:
+/// with so many landmarks and with a curve or without. The last specimen is `flawed`: all its
+/// landmarks lie at one place, or all points of its curve if there is one.
+fn small_set(folder: &Folder, landmarks: usize, curve: bool, flawed: bool) -> Desk {
+    let at = |i: usize, k: usize| {
+        let (i, k) = (i as f64, k as f64);
+        let x = 100.0 * k + 9.0 * (i * k).sin();
+        [x, 40.0 * (k - 2.0).powi(2) + 9.0 * (2.0 * i + k * k).cos()]
+    };
+    let make = || -> modan3_core::Result<()> {
+        let mut library = Library::create(&folder.file("shelf").join("library-1"))?;
+        let set = library.add_dataset(None, "small", 2)?;
+        let marks = (0..landmarks).map(|k| library.add_landmark_def(set, &format!("L{k}"), ""));
+        let marks: Vec<_> = marks.collect::<Result<_, _>>()?;
+        let line = curve.then(|| library.add_curve_def(set, "back", false, 10));
+        let line = line.transpose()?;
+        for i in 0..7 {
+            let specimen = library.add_specimen(set, &format!("S{i}"))?;
+            let one = |here: bool| flawed && i == 6 && here;
+            let of = |k: usize| if one(!curve) { [50.0, 60.0] } else { at(i, k) };
+            let values = marks.iter().enumerate();
+            let values = values.map(|(k, m)| (*m, Some(LandmarkValue::At(of(k).to_vec()))));
+            library.set_landmarks(specimen, &values.collect::<Vec<_>>())?;
+            if let Some(line) = line {
+                let trace = (0..5).map(|k| if one(curve) { [50.0, 60.0] } else { at(i, k) });
+                let points = points(&trace.collect::<Vec<_>>());
+                let trace = Trace {
+                    points,
+                    anchors: None,
+                };
+                library.set_trace(specimen, line, Some(&trace))?;
+            }
+        }
+        Ok(())
+    };
+    make().expect("a library for the test");
+    let options = Options {
+        shelf: Some(Shelf::at(folder.file("shelf"))),
+        ..Options::default()
+    };
+    let mut desk = Desk::with(Screen::Library, options);
+    desk.wait_for_library();
+    assert_eq!(desk.app.state.imported(), 1);
+    desk.app.state.choose_set(0);
+    desk
 }
 
 /// How far apart, in pixels of the picture.
@@ -170,41 +315,86 @@ fn no_words_are_cut_off_or_on_top_of_others_in_any_window() {
             desk.app.state.choose(if set == PHOTOS { 2 } else { 0 });
             desk.app.library.table = table;
             desk.frames(3);
-            let mut written: Vec<(&str, Rect)> = Vec::new();
-            for clipped in &desk.shapes {
-                let Shape::Text(text) = &clipped.shape else {
-                    continue;
-                };
-                let seen = clipped.clip_rect;
-                let place = Shape::Text(text.clone()).visual_bounding_rect();
-                let words = text.galley.text();
-                let cut = place.left() < seen.left() - 0.5 || place.right() > seen.right() + 0.5;
-                assert!(
-                    !cut,
-                    "{words:?} is cut off at {size:?} on screen {screen:?}"
-                );
-                let place = place.intersect(seen).shrink(1.0);
-                if words.is_empty() || !place.is_positive() {
-                    continue;
-                }
-                let over = written
-                    .iter()
-                    .find(|w| w.0 != words && w.1.intersects(place));
-                assert!(
-                    over.is_none(),
-                    "{words:?} on {over:?} at {size:?} on {screen:?}"
-                );
-                written.push((words, place));
-            }
+            desk.check_words();
         }
     }
+}
+
+#[test]
+fn long_names_can_be_told_apart_wherever_there_are_two_lines() {
+    for size in [vec2(1100.0, 700.0), vec2(1440.0, 900.0)] {
+        let mut desk = Desk::new(Screen::Library);
+        desk.size = size;
+        for (i, e) in desk.app.state.sets[PHOTOS].entries.iter_mut().enumerate() {
+            e.name = format!(
+                "Estaingia 20240{}-5{}-0{}-east {i:02}",
+                i % 10,
+                i % 7,
+                i % 9
+            );
+        }
+        desk.app.state.words += 1;
+        for i in [2, 7] {
+            desk.app.state.choose(i);
+            for screen in [Screen::Landmarks, Screen::Library, Screen::Space] {
+                desk.app.state.screen = screen;
+                desk.frames(3);
+                desk.check_words();
+                // One line at the top has no room for all of it.
+                let names = desk.texts().filter(|t| t.starts_with("Estaingia"));
+                let short = names.filter(|t| t.contains('…')).count();
+                assert!(short <= usize::from(screen == Screen::Landmarks));
+            }
+            let near = desk
+                .texts()
+                .filter(|t| t.contains('\n') && t.contains("ast"));
+            assert!(near.count() >= 3, "at {size:?}");
+        }
+    }
+}
+
+#[test]
+fn the_name_in_the_plot_covers_no_specimen() {
+    let mut desk = Desk::new(Screen::Space);
+    let mut written = 0;
+    for i in 0..desk.app.state.set().entries.len() {
+        desk.app.state.choose(i);
+        desk.frames(2);
+        desk.check_words();
+        let Some(name) = desk.app.seen.get("name in the plot") else {
+            continue;
+        };
+        written += 1;
+        let points = desk.app.seen.iter().filter(|s| s.0.starts_with("point "));
+        assert!(
+            points
+                .into_iter()
+                .all(|(_, at)| !name.contains(at.center()))
+        );
+    }
+    assert!(written > 5, "{written}");
+}
+
+#[test]
+fn a_set_without_groups_has_a_border_all_the_same() {
+    let mut desk = Desk::new(Screen::Space);
+    for v in &mut desk.app.state.sets[PHOTOS].variables {
+        v.values.truncate(1);
+    }
+    for e in &mut desk.app.state.sets[PHOTOS].entries {
+        e.values.fill(None);
+    }
+    desk.app.space = crate::space::Look::new(desk.app.state.set());
+    desk.frames(2);
+    assert!(desk.says("무리 테두리") && desk.app.seen.contains_key("border"));
+    desk.check_words();
 }
 
 #[test]
 fn a_specimen_is_chosen_in_the_sheet_and_opened_with_the_button() {
     let mut desk = Desk::new(Screen::Library);
     desk.click(desk.at("cell 3"));
-    assert_eq!(desk.app.state.set().selected, 3);
+    assert_eq!(desk.app.state.selected(), 3);
     desk.click(desk.at("edit"));
     assert!(desk.app.state.screen == Screen::Landmarks);
 }
@@ -242,7 +432,7 @@ fn korean_is_composed_in_the_table() {
     compose(&mut desk, &["ㅎ", "하", "한"], "한");
     compose(&mut desk, &["ㅆ", "쏘", "쏙"], "쪽");
     assert_eq!(desk.app.state.item().note, "한쪽");
-    assert_eq!(desk.app.state.set().selected, 3);
+    assert_eq!(desk.app.state.selected(), 3);
 }
 
 #[test]
@@ -257,7 +447,7 @@ fn a_row_stays_while_its_name_is_typed_even_if_the_search_no_longer_finds_it() {
     compose(&mut desk, &["ㄱ", "가"], "가");
     desk.frames(2);
     compose(&mut desk, &["ㅇ", "으", "은"], "은");
-    assert_eq!(desk.app.state.sets[PHOTOS].items[3].name, "가은");
+    assert_eq!(desk.app.state.sets[PHOTOS].entries[3].name, "가은");
 }
 
 #[test]
@@ -280,14 +470,14 @@ fn a_missing_landmark_is_placed_where_the_picture_is_pressed() {
     let mut desk = Desk::new(Screen::Landmarks);
     desk.app.state.choose(2);
     desk.frames(2);
-    let open = desk.app.state.next_open().expect("one is missing");
+    let open = desk.app.state.item().next_open().expect("one is missing");
     let at = desk.at(&format!("mark {open}")) + vec2(14.0, 5.0);
     desk.click(at);
-    assert!(desk.app.state.item().work.complete());
+    assert!(desk.app.state.item().complete());
     let placed = desk.at(&format!("mark {open}"));
     assert!(placed.distance(at) < 0.5, "{placed:?} instead of {at:?}");
     desk.key(Key::Delete, Modifiers::NONE);
-    assert!(!desk.app.state.item().work.complete());
+    assert!(!desk.app.state.item().complete());
 }
 
 #[test]
@@ -338,31 +528,103 @@ fn a_curve_takes_its_semi_landmarks_along() {
     desk.click(stepper.right_center() - vec2(14.0, 0.0));
     let more = desk.app.state.semi_landmarks(0).expect("they are there");
     assert_eq!(more.len(), before.len() + 1);
-    let trace = desk.app.state.item().work.traces[0].clone();
+    let trace = desk.app.state.item().traces[0].clone();
     let point = desk.map().to(trace[8]);
     desk.drag(point, vec2(0.0, -25.0));
-    let after = &desk.app.state.item().work.traces[0];
+    let after = &desk.app.state.item().traces[0];
     assert!(after[8][1] < trace[8][1] - 20.0 / desk.map().scale);
     assert_ne!(desk.app.state.semi_landmarks(0), Some(more));
     desk.app.state.curve = Some(OUTLINE);
     desk.frames(2);
-    let rough = desk.app.state.outline_again();
+    let rough = desk.app.state.outline_again(OUTLINE);
     let stepper = desk.app.seen["stepper 2"];
     desk.click(stepper.right_center() - vec2(14.0, 0.0));
-    assert_ne!(desk.app.state.outline_again(), rough);
+    assert_ne!(desk.app.state.outline_again(OUTLINE), rough);
 }
 
 #[test]
 fn points_in_the_plot_lead_to_their_specimens() {
     let mut desk = Desk::new(Screen::Space);
     desk.click(desk.at("point 5"));
-    assert_eq!(desk.app.state.set().selected, 5);
+    assert_eq!(desk.app.state.selected(), 5);
     assert!(desk.app.space.place.is_none());
     desk.drag(desk.at("point 5"), vec2(-60.0, 40.0));
     let place = desk.app.space.place.expect("it was dragged away");
     desk.drag(desk.at("place"), vec2(30.0, 0.0));
     let on = desk.app.space.place.expect("it is still away");
     assert!(on[0] > place[0] && (on[1] - place[1]).abs() < 1e-9);
+}
+
+#[test]
+fn the_place_can_be_dragged_however_small_the_plot_is() {
+    let mut desk = Desk::new(Screen::Space);
+    let mut small = [0; 2];
+    let low = (240..=700).step_by(8).map(|h| vec2(1100.0, h as f32));
+    let narrow = (600..=1100).step_by(8).map(|w| vec2(w as f32, 700.0));
+    for size in low.chain(narrow) {
+        desk.size = size;
+        desk.frames(2);
+        let plot = desk.app.seen["points"];
+        // Too small for the ring.
+        if plot.is_positive() && plot.size().min_elem() < 28.0 {
+            for k in [0, 1] {
+                small[k] += usize::from(plot.size()[k] < 28.0);
+            }
+            desk.drag(plot.center(), vec2(9.0, -5.0));
+            let place = desk.app.space.place.expect("it was dragged there");
+            assert!(place.iter().all(|v| v.is_finite()));
+        }
+    }
+    assert!(small[0] > 1 && small[1] > 1, "{small:?}");
+}
+
+/// The window is never smaller than the screens need, but its points could become larger.
+#[test]
+fn no_key_enlarges_the_whole_window() {
+    let mut desk = Desk::new(Screen::Library);
+    for key in [Key::Plus, Key::Equals, Key::Minus] {
+        desk.key(key, Modifiers::COMMAND);
+        desk.frames(2);
+        assert_eq!(desk.ctx.zoom_factor(), 1.0, "after {key:?}");
+    }
+}
+
+#[test]
+fn a_shape_that_differs_only_in_a_curve_is_not_called_the_mean() {
+    for landmarks in [0, 4] {
+        let folder = Folder::new(&format!("curve-{landmarks}"));
+        let mut desk = small_set(&folder, landmarks, true, false);
+        desk.app.state.screen = Screen::Space;
+        for i in 0..7 {
+            desk.app.state.choose(i);
+            desk.frames(2);
+            assert!(!desk.says("평균 형상 그대로입니다"));
+            assert_eq!(desk.says("곡선만 다릅니다"), landmarks == 0);
+            desk.check_words();
+        }
+        desk.app.space.place = Some([0.0; 2]);
+        desk.frames(2);
+        assert!(desk.says("평균 형상 그대로입니다"));
+    }
+}
+
+#[test]
+fn a_specimen_without_a_shape_is_not_taken_for_a_changed_one() {
+    for curve in [false, true] {
+        let folder = Folder::new(if curve { "flawed-curve" } else { "flawed" });
+        let mut desk = small_set(&folder, 4, curve, true);
+        desk.app.state.choose(6);
+        desk.frames(2);
+        assert_eq!(desk.app.state.analysed(6), None);
+        assert!(desk.says("한 자리에 모여 있어") && !desk.says("바뀐 랜드마크"));
+        desk.check_words();
+        desk.app.state.move_mark(0, [1.0, 2.0, 0.0]);
+        desk.frames(2);
+        assert!(!desk.says("한 자리에 모여 있어") && desk.says("바뀐 랜드마크"));
+        desk.app.state.choose(0);
+        desk.frames(2);
+        assert!(desk.app.seen.contains_key("bent"));
+    }
 }
 
 #[test]
@@ -385,8 +647,7 @@ fn a_model_is_marked_on_its_surface_and_turned_beside_it() {
 
 #[test]
 fn an_unreadable_file_is_named_in_the_window() {
-    let arguments = ["/nowhere/skull.obj".to_owned()];
-    let options = crate::read_options(arguments.into_iter());
+    let options = crate::read_options(["/nowhere/skull.obj".into()].into_iter());
     let notice = options.notice.expect("there is no such file");
     assert!(notice.starts_with("skull.obj"));
     let mut desk = Desk::new(Screen::Library);
@@ -398,9 +659,12 @@ fn an_unreadable_file_is_named_in_the_window() {
 #[test]
 fn groups_can_be_hidden_one_by_one() {
     let mut desk = Desk::new(Screen::Space);
-    let genus = desk.app.state.sets[PHOTOS].items[0].genus;
+    let photos = &desk.app.state.sets[PHOTOS];
+    let groups = photos.legend(photos.grouping());
+    let own = groups.iter().position(|g| g.members.contains(&0));
+    let own = own.expect("every specimen is in a group");
     desk.app.seen.remove("point 0");
-    desk.click(desk.at(&format!("group {genus}")));
+    desk.click(desk.at(&format!("group {own}")));
     desk.app.seen.clear();
     desk.frames(1);
     assert!(!desk.app.seen.contains_key("point 0"));
@@ -436,7 +700,7 @@ fn placing_a_landmark_far_out_does_not_move_the_picture() {
     let other = desk.at("mark 0");
     let at = desk.at("mark 17") + vec2(0.0, 40.0);
     desk.click(at);
-    assert!(desk.app.state.item().work.complete());
+    assert!(desk.app.state.item().complete());
     assert!(desk.at("mark 17").distance(at) < 0.5);
     assert!(desk.at("mark 0").distance(other) < 0.5);
 }
@@ -467,6 +731,49 @@ fn arrow_keys_move_a_landmark_over_a_model() {
     }
 }
 
+/// Scanners measure in their own units and from anywhere, and not every format can be opened.
+#[test]
+fn landmarks_are_in_sight_also_if_the_model_cannot_be_opened() {
+    let [without, unreadable] = [false, true].map(|unreadable| {
+        let mut desk = Desk::new(Screen::Landmarks);
+        let entries = &mut desk.app.state.sets[SCANS].entries;
+        for (i, e) in entries.iter_mut().enumerate() {
+            e.model = unreadable.then(|| Model::File("/nowhere/skull.ply".into()));
+            for m in &mut e.landmarks {
+                if let Mark::At(at) = m {
+                    // Not as the mean lies.
+                    let [x, y, z] = *at;
+                    *m = Mark::At([y, -x, z].map(|v| 40.0 * v + 100.0 + 300.0 * i as f64));
+                }
+            }
+        }
+        desk.app.state.choose_set(SCANS);
+        [0, 1].map(|i| {
+            desk.app.state.choose(i);
+            for _ in 0..600 {
+                desk.frames(1);
+                if !unreadable || desk.says("모델을 열지 못했습니다.") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            desk.frames(2);
+            assert_eq!(unreadable, desk.says("모델을 열지 못했습니다."));
+            let view = desk.app.seen["view 0"];
+            let numbers = desk.app.seen.iter();
+            let numbers = numbers
+                .filter(|(name, at)| name.starts_with("number ") && view.contains_rect(**at));
+            assert!(numbers.count() > 12, "specimen {i}");
+            let before = desk.mark(3);
+            desk.app.state.mark = Some(3);
+            desk.key(Key::ArrowRight, Modifiers::NONE);
+            assert_ne!(desk.mark(3), before);
+            desk.app.editor.camera
+        })
+    });
+    assert!(without == unreadable, "not seen from the same side");
+}
+
 #[test]
 fn keys_during_a_drag_change_nothing_else() {
     for (key, modifiers) in [
@@ -477,8 +784,10 @@ fn keys_during_a_drag_change_nothing_else() {
         desk.app.state.choose(5);
         desk.frames(2);
         let works = |desk: &Desk| {
-            let items = desk.app.state.sets[PHOTOS].items.iter();
-            items.map(|i| i.work.clone()).collect::<Vec<_>>()
+            let items = desk.app.state.sets[PHOTOS].entries.iter();
+            items
+                .map(|i| (i.landmarks.clone(), i.traces.clone()))
+                .collect::<Vec<_>>()
         };
         let before = works(&desk);
         let from = desk.at("mark 3");
@@ -520,8 +829,8 @@ fn undo_works_only_where_its_button_is() {
     desk.app.state.choose(3);
     desk.frames(1);
     desk.key(Key::Z, Modifiers::COMMAND);
-    assert_eq!(desk.app.state.set().selected, 3);
-    assert_eq!(desk.app.state.sets[PHOTOS].items[0].work.placed(), 17);
+    assert_eq!(desk.app.state.selected(), 3);
+    assert_eq!(desk.app.state.sets[PHOTOS].entries[0].placed(), 17);
 }
 
 #[test]
@@ -569,10 +878,36 @@ fn landmarks_stay_within_the_photograph() {
     desk.click(desk.at("mark 5"));
     assert!(!desk.says("까지입니다"));
     desk.click(desk.at("mark 4"));
+    assert!(!desk.says("까지입니다"));
     desk.drag(desk.at("mark 4"), vec2(0.0, -2000.0));
     assert_eq!(desk.mark(4)[1], 0.0);
     desk.key(Key::ArrowUp, Modifiers::NONE);
     assert_eq!(desk.mark(4)[1], 0.0);
+}
+
+#[test]
+fn a_refused_coordinate_is_not_reported_for_another_specimen() {
+    for go in [
+        (|desk: &mut Desk| desk.key(Key::PageDown, Modifiers::NONE)) as fn(&mut Desk),
+        |desk| {
+            desk.app.state.screen = Screen::Library;
+            desk.frames(1);
+            desk.app.state.screen = Screen::Landmarks;
+        },
+        |desk| desk.key(Key::ArrowRight, Modifiers::NONE),
+    ] {
+        let mut desk = Desk::new(Screen::Landmarks);
+        desk.click(desk.at("mark 0"));
+        desk.click(desk.at("field x"));
+        desk.key(Key::A, Modifiers::COMMAND);
+        desk.write("9999");
+        desk.key(Key::Enter, Modifiers::NONE);
+        desk.frames(1);
+        assert!(desk.says("x는 0부터"));
+        go(&mut desk);
+        desk.frames(2);
+        assert!(!desk.says("x는 0부터"));
+    }
 }
 
 #[test]
@@ -583,12 +918,12 @@ fn up_and_down_keep_to_the_column() {
     for key in [[Key::ArrowDown; 6], [Key::ArrowUp; 6]].concat() {
         desk.key(key, Modifiers::NONE);
         desk.frames(12);
-        let now = desk.app.state.set().selected;
+        let now = desk.app.state.selected();
         let x = desk.at(&format!("cell {now}")).x;
         // Shorter rows end before it.
         assert!(x < column + 1.0, "{now} at {x}, not {column}");
     }
-    assert_eq!(desk.app.state.set().selected, 3);
+    assert_eq!(desk.app.state.selected(), 3);
 }
 
 #[test]
@@ -628,8 +963,7 @@ fn the_specimen_chosen_elsewhere_is_in_view_in_the_library() {
 
 #[test]
 fn a_file_is_opened_or_the_reason_is_given_in_korean() {
-    let dir = std::env::temp_dir().join(format!("modan3-egui-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("a directory for the test");
+    let folder = Folder::new("models");
     let corners = |far: f64| {
         let far = format!("{far:e}");
         format!("v 5 5 5\nv {far} 5 5\nv 5 {far} 5\nv 5 5 {far}\n")
@@ -637,19 +971,240 @@ fn a_file_is_opened_or_the_reason_is_given_in_korean() {
     let sides = "f 1 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\n";
     for (words, expected) in [
         (corners(6.0) + sides, None),
-        (corners(6.0), Some("면이 하나도 없습니다")),
+        (corners(6.0), Some("면이 없습니다")),
         (corners(5.0) + sides, Some("크기가 0")),
         (corners(1e200) + sides, Some("크기가 0")),
         (corners(6.0) + "f 1 2 9\n", Some("없는 꼭짓점")),
         ("v 1 2\n".to_owned(), Some("1번째 줄")),
     ] {
-        let path = dir.join("stone.obj");
+        let path = folder.file("stone.obj");
         std::fs::write(&path, &words).expect("the file of the test");
-        let options = crate::read_options([path.display().to_string()].into_iter());
+        let options = crate::read_options([path.into_os_string()].into_iter());
         let notice = options.notice;
         assert_eq!(notice.is_none(), expected.is_none(), "{words}: {notice:?}");
         let notice = notice.unwrap_or_default();
         assert!(notice.contains(expected.unwrap_or("")), "{words}: {notice}");
     }
-    std::fs::remove_dir_all(&dir).expect("the directory of the test");
+}
+
+/// As on disks that were written before file names were UTF-8.
+#[cfg(unix)]
+#[test]
+fn a_name_that_is_no_text_is_a_name_as_well() {
+    use std::os::unix::ffi::OsStringExt as _;
+    let named = |end: &[u8]| std::ffi::OsString::from_vec([b"/nowhere/\xc7\xd1", end].concat());
+    let options = crate::read_options([named(b".db")].into_iter());
+    assert_eq!(options.database, Some(named(b".db").into()));
+    let options = crate::read_options([named(b".obj")].into_iter());
+    assert!(options.notice.is_some_and(|n| n.contains(".obj 파일을")));
+}
+
+#[test]
+fn every_screen_shows_every_set_of_a_library() {
+    let folder = Folder::new("screens");
+    let mut desk = Desk::with(Screen::Library, folder.options(&modan2_library()));
+    desk.wait_for_library();
+    let count = desk.app.state.imported();
+    assert!(count > 1);
+    // The smallest window that there can be, and one that a system makes even smaller.
+    let sizes = [vec2(1440.0, 900.0), vec2(1100.0, 700.0), vec2(640.0, 400.0)];
+    for (n, size) in sizes.into_iter().enumerate() {
+        desk.size = size;
+        for set in 0..desk.app.state.sets.len() {
+            desk.app.state.choose_set(set);
+            for (screen, other) in [
+                (Screen::Library, false),
+                (Screen::Library, true),
+                (Screen::Landmarks, false),
+                (Screen::Landmarks, true),
+                (Screen::Space, false),
+            ] {
+                desk.app.state.screen = screen;
+                desk.frames(1);
+                desk.app.library.table = other;
+                desk.app.editor.four = other;
+                desk.frames(2);
+                if n < 2 {
+                    desk.check_words();
+                }
+                // Also with no landmark in hand.
+                desk.app.state.mark = None;
+                desk.frames(1);
+            }
+        }
+    }
+}
+
+#[test]
+fn what_a_library_has_none_of_is_not_missed() {
+    let folder = Folder::new("empty");
+    let mut desk = Desk::with(Screen::Library, folder.options(&modan2_library()));
+    desk.wait_for_library();
+    // Nothing chosen, nothing to compare, nothing to place.
+    let set = desk.app.state.set;
+    desk.app.state.sets[set].entries.clear();
+    desk.app.state.sets[set].study = Err("표본이 없습니다.".to_owned());
+    let id = desk.app.state.sets[set].id;
+    desk.app.looks.remove(&id);
+    for screen in [Screen::Library, Screen::Landmarks, Screen::Space] {
+        desk.app.state.screen = screen;
+        desk.frames(2);
+        for key in [Key::ArrowDown, Key::Enter, Key::Delete, Key::PageDown] {
+            desk.key(key, Modifiers::NONE);
+            desk.app.state.screen = screen;
+        }
+        desk.check_words();
+    }
+}
+
+#[test]
+fn a_library_is_chosen_unless_the_user_already_does_something() {
+    for touched in [false, true] {
+        let folder = Folder::new(if touched { "touched" } else { "calm" });
+        // It was imported some other day.
+        Desk::with(Screen::Library, folder.options(&modan2_library())).wait_for_library();
+        let mut options = folder.options(&modan2_library());
+        options.database = None;
+        let ctx = egui::Context::default();
+        let mut desk = Desk {
+            app: App::new(&ctx, options, None),
+            ctx,
+            size: vec2(1440.0, 900.0),
+            time: 0.0,
+            shapes: Vec::new(),
+        };
+        if touched {
+            desk.app.touched = true;
+        }
+        desk.wait_for_library();
+        let own = desk.app.state.imported();
+        assert!(own > 0);
+        assert_eq!(desk.app.state.set < own, !touched);
+        assert!(!desk.app.state.set().entries.is_empty());
+        assert!(!desk.says("가져왔습니다"), "that was another day");
+    }
+}
+
+#[test]
+fn a_library_that_is_opened_again_takes_the_place_of_the_first() {
+    let folder = Folder::new("again");
+    let mut desk = Desk::with(Screen::Library, folder.options(&modan2_library()));
+    desk.wait_for_library();
+    let ids = |desk: &Desk| -> Vec<u64> { desk.app.state.sets.iter().map(|s| s.id).collect() };
+    let (before, own) = (ids(&desk), desk.app.state.imported());
+    desk.app.state.move_mark(0, [1.0, 2.0, 0.0]);
+    // Its pictures are only just being made.
+    let second = folder.options(&modan2_library());
+    desk.app.import = crate::opening::Import::new(&desk.ctx, second.shelf, second.database);
+    desk.wait_for_library();
+    let after = ids(&desk);
+    assert_eq!(
+        (after.len(), desk.app.state.imported()),
+        (before.len(), own)
+    );
+    assert!(before[..own].iter().all(|id| !after.contains(id)));
+    assert_eq!(before[own..], after[own..]);
+    assert!(desk.app.state.set < own && !desk.app.state.can_undo());
+    for screen in [Screen::Library, Screen::Landmarks, Screen::Space] {
+        desk.app.state.screen = screen;
+        for _ in 0..200 {
+            desk.frames(1);
+            if desk.app.pictures.waiting() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(desk.app.pictures.waiting(), 0);
+    }
+}
+
+#[test]
+fn a_photograph_lies_under_its_landmarks() {
+    let folder = Folder::new("photograph");
+    let mut desk = Desk::with(Screen::Landmarks, folder.options(&modan2_library()));
+    desk.wait_for_library();
+    let sets = desk.app.state.sets.iter();
+    let flat = |s: &modan3_study::Set| s.entries.iter().position(|e| e.picture.is_some());
+    let (set, item) = sets
+        .enumerate()
+        .find_map(|(i, s)| Some((i, flat(s)?)))
+        .expect("there are photographs");
+    desk.app.state.choose_set(set);
+    desk.app.state.choose(item);
+    let size = desk.app.state.item().picture.as_ref().map(|p| p.size);
+    let [w, h] = size.expect("it has one").map(|v| v as f64);
+    for _ in 0..600 {
+        desk.frames(1);
+        if desk.app.pictures.waiting() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let map = desk.map();
+    let place = Rect::from_min_max(map.to([0.0; 2]), map.to([w, h]));
+    let drawn = desk.shapes.iter().any(|s| match &s.shape {
+        Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| {
+            let all = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            (r.rect.min - place.min).length() < 0.1
+                && (r.rect.max - place.max).length() < 0.1
+                && (b.uv.min - all.min).length() + (b.uv.max - all.max).length() < 1e-4
+        }),
+        _ => false,
+    });
+    assert!(drawn, "all of the photograph at {place:?}");
+}
+
+#[test]
+fn a_drawing_begun_at_the_edge_of_the_sheet_is_complete() {
+    let mut desk = Desk::new(Screen::Library);
+    // One without a photograph.
+    let bare = |e: &modan3_study::Entry| e.picture.is_none();
+    let set = desk.app.state.set();
+    let item = set.entries.iter().position(bare).expect("some have none");
+    for e in &mut desk.app.state.sets[PHOTOS].entries {
+        e.picture = None;
+    }
+    let vertices = |desk: &Desk| {
+        let cell = desk.app.seen[&format!("cell {item}")];
+        let inside = |s: &&egui::epaint::ClippedShape| cell.contains_rect(s.clip_rect);
+        let sizes = desk
+            .shapes
+            .iter()
+            .filter(inside)
+            .filter_map(|s| match &s.shape {
+                Shape::Mesh(m) if m.texture_id == Default::default() => Some(m.vertices.len()),
+                _ => None,
+            });
+        sizes.max()
+    };
+    // Seen whole, and then made again while only a corner of it is in the window.
+    desk.app.state.choose(item);
+    desk.frames(20);
+    let whole = vertices(&desk).expect("it is drawn");
+    assert!(whole > 500);
+    let cell = desk.app.seen[&format!("cell {item}")];
+    desk.app.sketches.keep(&Default::default());
+    let size = desk.size;
+    desk.size.y = cell.top() + 10.0;
+    desk.frames(1);
+    desk.size = size;
+    desk.frames(1);
+    assert_eq!(vertices(&desk), Some(whole));
+}
+
+#[test]
+fn every_set_is_looked_at_in_its_own_way() {
+    let mut desk = Desk::new(Screen::Library);
+    desk.app.library.table = true;
+    desk.frames(1);
+    desk.app.state.choose(7);
+    desk.click(desk.at(&format!("set {SCANS}")));
+    assert_eq!((desk.app.state.set, desk.app.state.selected()), (SCANS, 0));
+    assert!(!desk.app.library.table);
+    desk.click(desk.at(&format!("set {PHOTOS}")));
+    assert!(desk.app.library.table);
+    assert_eq!(desk.app.state.selected(), 7);
+    // The row above them only holds them.
+    desk.click(desk.at("set 0"));
+    assert_eq!(desk.app.state.set, PHOTOS);
 }

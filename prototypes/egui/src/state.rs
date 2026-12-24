@@ -1,10 +1,12 @@
 //! What the window works on, without drawing anything: the data sets, what is chosen, and every
 //! change to landmarks and curves with its undoing.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use modan3_core::curve::resample;
 use modan3_core::efa::{Efa, Normalization};
-use modan3_core::warp::Warp;
-use modan3_demo::{CURVES, Form, GROUPS, Kind, LANDMARK_NAMES, PICTURE, Study, points};
+use modan3_study::{Entry, Mark, Set, points};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Screen {
@@ -14,63 +16,36 @@ pub enum Screen {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum By {
-    Genus,
-    Locality,
-    Nothing,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tool {
     Select,
     Landmark,
     Curve,
 }
 
-/// A landmark of one specimen. On photographs the third coordinate is 0.
-#[derive(Clone, Copy, PartialEq, Debug, Default)]
-pub struct Mark {
-    pub at: Option<[f64; 3]>,
-    /// Looked for and not there, so it is not asked for again.
-    pub absent: bool,
-}
-
 /// Everything about a specimen that can be undone.
-#[derive(Clone, PartialEq, Debug, Default)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Work {
-    pub marks: Vec<Mark>,
-    /// As traced, in the order of [`CURVES`].
+    pub landmarks: Vec<Mark>,
     pub traces: Vec<Vec<[f64; 2]>>,
-    /// Around the whole body, closed.
-    pub outline: Vec<[f64; 2]>,
 }
 
-pub struct Item {
-    pub name: String,
-    pub note: String,
-    pub genus: usize,
-    pub locality: usize,
-    /// Whether there is a photograph.
-    pub pictured: bool,
-    pub form: Option<Form>,
-    pub work: Work,
-}
-
-pub struct Set {
-    pub title: String,
-    /// Models instead of photographs.
-    pub solid: bool,
-    /// Whether the landmarks are those of [`LANDMARK_NAMES`]; otherwise they are only counted.
-    pub named: bool,
-    pub items: Vec<Item>,
-    pub selected: usize,
+/// What belongs to a set besides what is in it.
+struct View {
+    selected: usize,
+    /// Semi-landmarks on each curve, the same for all specimens: an analysis cannot compare
+    /// specimens with different numbers. In the set itself stay those of the last analysis.
+    semi: Vec<usize>,
+    /// The specimens that were changed, as the analysis found them.
+    before: HashMap<usize, Work>,
+    /// How often each specimen was changed.
+    versions: HashMap<usize, u64>,
 }
 
 struct Step {
-    set: usize,
+    set: u64,
     item: usize,
     work: Work,
-    semi: [usize; 2],
+    semi: Vec<usize>,
     run: Option<Run>,
 }
 
@@ -84,249 +59,302 @@ enum Run {
 }
 
 pub struct State {
-    pub study: Study,
-    pub localities: Vec<&'static str>,
     pub sets: Vec<Set>,
+    /// See [`State::imported`].
+    imported: usize,
+    /// One that can be chosen, see [`State::holds_sets`].
     pub set: usize,
+    /// By [`Set::id`].
+    views: HashMap<u64, View>,
     pub screen: Screen,
     pub tool: Tool,
     /// The landmark in hand.
     pub mark: Option<usize>,
-    /// The curve in hand; the outline comes after [`CURVES`].
+    /// The curve in hand.
     pub curve: Option<usize>,
-    /// Semi-landmarks on each of [`CURVES`], the same for all specimens: an analysis cannot
-    /// compare specimens with different numbers.
-    pub semi: [usize; 2],
     pub harmonics: usize,
+    /// How often a name or a note was changed.
+    pub words: u64,
     undo: Vec<Step>,
     redo: Vec<Step>,
 }
 
-pub const PHOTOS: usize = 0;
-pub const SCANS: usize = 1;
-pub const OUTLINE: usize = CURVES.len();
-const SCANNED: usize = 6;
+/// What the screens ask about a specimen.
+pub trait Marks {
+    /// Whether every landmark has a place.
+    fn complete(&self) -> bool;
+    /// The landmarks still to be placed.
+    fn open(&self) -> Vec<usize>;
+    /// The landmarks that were looked for and are not there.
+    fn absent(&self) -> Vec<usize>;
+    fn next_open(&self) -> Option<usize>;
+}
+
+impl Marks for Entry {
+    fn complete(&self) -> bool {
+        self.placed() == self.landmarks.len()
+    }
+
+    fn open(&self) -> Vec<usize> {
+        which(&self.landmarks, Mark::Open)
+    }
+
+    fn absent(&self) -> Vec<usize> {
+        which(&self.landmarks, Mark::Absent)
+    }
+
+    fn next_open(&self) -> Option<usize> {
+        self.landmarks.iter().position(|m| *m == Mark::Open)
+    }
+}
+
+fn which(marks: &[Mark], kind: Mark) -> Vec<usize> {
+    (0..marks.len()).filter(|i| marks[*i] == kind).collect()
+}
 
 impl State {
-    /// `opened` is the name of the model given at the start.
-    pub fn new(opened: Option<String>) -> Self {
-        let study = Study::new();
-        let mut localities: Vec<&str> = study.entries.iter().map(|e| e.locality).collect();
-        localities.sort_unstable();
-        localities.dedup();
-        let locality = |name: &str| localities.iter().position(|l| *l == name).unwrap_or(0);
-        let photos = study.entries.iter().map(|e| Item {
-            name: e.name.clone(),
-            note: String::new(),
-            genus: e.group,
-            locality: locality(e.locality),
-            pictured: e.kind == Kind::Photograph,
-            form: Some(e.form),
-            work: Work {
-                marks: e.landmarks.iter().map(|at| flat(*at)).collect(),
-                traces: e.traces.clone(),
-                outline: e.form.outline(PICTURE),
-            },
-        });
-        let scans = study.entries[..SCANNED].iter().map(|e| Item {
-            name: e.name.clone(),
-            note: String::new(),
-            genus: e.group,
-            locality: locality(e.locality),
-            pictured: false,
-            form: Some(e.form),
-            work: Work {
-                marks: e.form.landmarks_3d().into_iter().map(placed).collect(),
-                ..Work::default()
-            },
-        });
-        let set = |title: &str, solid, named, items| Set {
-            title: title.to_owned(),
-            solid,
-            named,
-            items,
-            selected: 0,
-        };
-        let mut sets = vec![
-            set("등쪽 사진", false, true, photos.collect()),
-            set("3D 스캔", true, true, scans.collect()),
-        ];
-        if let Some(name) = &opened {
-            let item = Item {
-                name: name.clone(),
-                note: String::new(),
-                genus: 0,
-                locality: 0,
-                pictured: false,
-                form: None,
-                work: Work::default(),
-            };
-            sets.push(set(name, true, false, vec![item]));
-        }
+    /// `opened` is the model given at the start.
+    pub fn new(opened: Option<Set>) -> Self {
+        let own_file = opened.is_some();
+        let sets: Vec<Set> = opened.into_iter().chain(modan3_study::demo()).collect();
         let mut state = Self {
-            localities,
-            set: if opened.is_some() { SCANS + 1 } else { PHOTOS },
-            screen: if opened.is_some() {
+            views: sets.iter().map(|s| (s.id, View::new(s))).collect(),
+            sets,
+            imported: 0,
+            set: 0,
+            screen: if own_file {
                 Screen::Landmarks
             } else {
                 Screen::Library
             },
-            sets,
-            study,
             tool: Tool::Landmark,
             mark: None,
             curve: None,
-            semi: CURVES.map(|c| c.1),
             harmonics: 8,
+            words: 0,
             undo: Vec::new(),
             redo: Vec::new(),
         };
+        state.set = state.first_with_specimens().unwrap_or(0);
         state.mark = state.first();
         state
+    }
+
+    /// Puts the sets of a library before the others, in place of those of an earlier one. The
+    /// first with specimens is chosen if `choose` says so or if the chosen one is gone.
+    pub fn import(&mut self, sets: Vec<Set>, choose: bool) {
+        let now = self.set().id;
+        let count = sets.len();
+        self.views.extend(sets.iter().map(|s| (s.id, View::new(s))));
+        for old in self.sets.splice(..self.imported, sets) {
+            self.views.remove(&old.id);
+        }
+        self.imported = count;
+        let known = &self.views;
+        self.undo.retain(|s| known.contains_key(&s.set));
+        self.redo.retain(|s| known.contains_key(&s.set));
+        let kept = self.sets.iter().position(|s| s.id == now);
+        let first = self.first_with_specimens().unwrap_or(0);
+        match kept {
+            Some(kept) => {
+                self.set = kept;
+                if choose && first < count {
+                    self.choose_set(first);
+                }
+            }
+            None => {
+                self.set = first;
+                self.enter();
+            }
+        }
+    }
+
+    /// How many sets, at the beginning, come from a library.
+    pub fn imported(&self) -> usize {
+        self.imported
+    }
+
+    /// Whether this is where another part of the tree begins: a library, a file, the example.
+    pub fn starts_part(&self, set: usize) -> bool {
+        set > 0 && self.sets[set].depth == 0 && set >= self.imported
+    }
+
+    fn first_with_specimens(&self) -> Option<usize> {
+        self.sets.iter().position(|s| !s.entries.is_empty())
+    }
+
+    /// Whether a set is only there to hold others. It cannot be chosen.
+    pub fn holds_sets(&self, set: usize) -> bool {
+        let inside = self.sets.get(set + 1);
+        self.sets[set].entries.is_empty() && inside.is_some_and(|s| s.depth > self.sets[set].depth)
     }
 
     pub fn set(&self) -> &Set {
         &self.sets[self.set]
     }
 
-    pub fn item(&self) -> &Item {
-        let set = self.set();
-        &set.items[set.selected]
+    fn view(&self) -> &View {
+        &self.views[&self.set().id]
     }
 
-    fn work(&mut self) -> &mut Work {
+    /// The chosen specimen, 0 in a set without any.
+    pub fn selected(&self) -> usize {
+        self.view().selected
+    }
+
+    /// The chosen specimen. Not to be asked for in a set without any.
+    pub fn item(&self) -> &Entry {
+        &self.set().entries[self.selected()]
+    }
+
+    /// Changes whenever the landmarks or curves of a specimen do.
+    pub fn version(&self, item: usize) -> u64 {
+        self.view().versions.get(&item).copied().unwrap_or(0)
+    }
+
+    /// Changes whenever anything of the chosen set does.
+    pub fn edits(&self) -> u64 {
+        self.view().versions.values().sum()
+    }
+
+    /// The chosen specimen, about to be changed.
+    fn work(&mut self) -> &mut Entry {
         let set = &mut self.sets[self.set];
-        &mut set.items[set.selected].work
-    }
-
-    /// Whether these are the specimens given at the start and not the user's own file.
-    pub fn has_groups(&self) -> bool {
-        self.set().named
+        let view = self.views.entry(set.id).or_insert_with(|| View::new(set));
+        *view.versions.entry(view.selected).or_default() += 1;
+        &mut set.entries[view.selected]
     }
 
     pub fn choose_set(&mut self, set: usize) {
-        if set != self.set {
+        if set != self.set && !self.holds_sets(set) {
             self.set = set;
-            self.mark = self.first();
-            self.curve = None;
-            if self.set().solid && self.tool == Tool::Curve {
-                self.tool = Tool::Landmark;
-            }
+            self.enter();
+        }
+    }
+
+    fn enter(&mut self) {
+        self.mark = self.first();
+        self.curve = None;
+        if self.set().curves.is_empty() && self.tool == Tool::Curve {
+            self.tool = Tool::Landmark;
         }
     }
 
     pub fn choose(&mut self, item: usize) {
-        if item != self.set().selected {
-            self.sets[self.set].selected = item;
+        if item != self.selected() && item < self.set().entries.len() {
+            if let Some(view) = self.views.get_mut(&self.sets[self.set].id) {
+                view.selected = item;
+            }
             self.mark = self.first();
         }
     }
 
-    pub fn group_names(&self, by: By) -> Vec<&'static str> {
-        match by {
-            By::Genus => GROUPS.to_vec(),
-            By::Locality => self.localities.clone(),
-            By::Nothing => vec![""],
-        }
-    }
-
-    pub fn group_of(item: &Item, by: By) -> usize {
-        match by {
-            By::Genus => item.genus,
-            By::Locality => item.locality,
-            By::Nothing => 0,
-        }
-    }
-
-    /// Short and full name of a landmark.
-    pub fn landmark_name(&self, mark: usize) -> (&'static str, &'static str) {
-        let names = self.set().named.then(|| LANDMARK_NAMES.get(mark)).flatten();
-        names.copied().unwrap_or(("", ""))
-    }
-
-    /// The first landmark that is still to be placed.
-    pub fn next_open(&self) -> Option<usize> {
-        self.item().work.next_open()
-    }
-
     /// The landmark that is in hand when a specimen comes up: the next to place, or the first.
     fn first(&self) -> Option<usize> {
-        let any = (!self.item().work.marks.is_empty()).then_some(0);
-        self.next_open().or(any)
+        let entry = self.set().entries.get(self.selected())?;
+        let any = (!entry.landmarks.is_empty()).then_some(0);
+        entry.next_open().or(any)
     }
 
-    /// Where a landmark that is not placed should be, going by the mean shape and all that is
-    /// placed. Only on photographs.
-    pub fn expected(&self, mark: usize) -> Option<[f64; 2]> {
-        if self.set().solid {
-            return None;
+    /// Whether the set says which landmarks there are. Otherwise there can always be one more.
+    pub fn named(&self) -> bool {
+        !self.set().landmarks.is_empty()
+    }
+
+    /// Short and full name of a landmark. Either can be empty, and they are never the same. Both
+    /// are empty if nobody has named it.
+    pub fn landmark_name(&self, mark: usize) -> (&str, &str) {
+        match self.set().landmarks.get(mark) {
+            Some(l) if l.code == l.name => (&l.code, ""),
+            // Made up from its number.
+            Some(l) if l.code.is_empty() && l.name == numbered(mark) => ("", ""),
+            Some(l) => (&l.code, &l.name),
+            None => ("", ""),
         }
-        // The curves help as well: the edge of the tail leads to its end.
-        let placed = self.configuration(self.set().selected).into_iter();
-        let all = placed.zip(&self.study.mean);
-        let (here, mean): (Vec<_>, Vec<_>) = all.filter_map(|(a, mean)| Some((a?, *mean))).unzip();
-        if here.len() < 3 {
-            return None;
-        }
-        let at = Warp::new(&points(&mean), &points(&here))
-            .and_then(|w| w.apply(&points(&[self.study.mean[mark]])))
-            .ok()?;
-        Some([at.coords()[0], at.coords()[1]])
+    }
+
+    /// Where each landmark of the chosen specimen that is not placed should be, going by the mean
+    /// shape and all that is placed. Only on photographs.
+    pub fn expected(&self) -> Vec<Option<[f64; 2]>> {
+        let marks = &self.item().landmarks;
+        let there = || {
+            let study = self.set().study.as_ref().ok().filter(|s| s.flat())?;
+            if marks.iter().all(|m| m.at().is_some()) {
+                return None;
+            }
+            // The curves help as well: the edge of the tail leads to its end.
+            study.expected(&self.configuration(self.item()))
+        };
+        let there = there().unwrap_or_default();
+        let open = |m: usize| there.get(m).filter(|_| marks[m].at().is_none()).copied();
+        (0..marks.len()).map(open).collect()
     }
 
     /// Call before a change.
     fn remember(&mut self, run: Option<Run>) {
-        let (set, item) = (self.set, self.set().selected);
+        let (set, item) = (self.set().id, self.selected());
         self.redo.clear();
+        let work = Work::of(self.item());
+        if let Some(view) = self.views.get_mut(&set) {
+            view.before.entry(item).or_insert_with(|| work.clone());
+        }
         let same = |s: &Step| run.is_some() && (s.set, s.item, s.run) == (set, item, run);
         if !self.undo.last().is_some_and(same) {
-            let (work, semi) = (self.item().work.clone(), self.semi);
             self.undo.push(Step {
                 set,
                 item,
                 work,
-                semi,
+                semi: self.view().semi.clone(),
                 run,
             });
         }
     }
 
-    /// The nearest place where a landmark can be: a photograph has edges.
-    fn within(&self, at: [f64; 3]) -> [f64; 3] {
-        if self.set().solid {
-            return at;
+    /// How large a coordinate can be, if a photograph has an edge there. None is below 0 then.
+    pub fn limit(&self, axis: usize) -> Option<usize> {
+        let picture = self.item().picture.as_ref()?;
+        picture.size.get(axis).copied()
+    }
+
+    /// Whether a landmark can have this coordinate.
+    pub fn accepts(&self, axis: usize, value: f64) -> bool {
+        let limit = self.limit(axis);
+        limit.is_none_or(|most| (0.0..=most as f64).contains(&value))
+    }
+
+    /// Where something goes that is moved from one place to another: not over the edges of the
+    /// photograph. What lies beside it already can come nearer, each coordinate by itself.
+    fn within(&self, from: [f64; 3], to: [f64; 3]) -> [f64; 3] {
+        let mut at = to;
+        for k in 0..3 {
+            if let Some(most) = self.limit(k) {
+                at[k] = to[k].clamp(from[k].min(0.0), from[k].max(most as f64));
+            }
         }
-        let [x, y] = [0, 1].map(|k| at[k].clamp(0.0, PICTURE[k] as f64));
-        [x, y, 0.0]
+        at
     }
 
-    /// Whether a landmark can be there.
-    pub fn accepts(&self, at: [f64; 3]) -> bool {
-        self.within(at) == at
-    }
-
-    /// Places the landmark in hand if it is open, or else the next open one, and goes on to
-    /// the one after it. In a file without named landmarks there is always one more.
+    /// Places the landmark in hand if it has no place, or else the next open one, and goes on to
+    /// the one after it. Where nobody has said which landmarks there are, there is always one
+    /// more.
     pub fn place(&mut self, at: [f64; 3]) {
-        if !self.accepts(at) {
+        if !(0..3).all(|k| self.accepts(k, at[k])) {
             return;
         }
-        let open = |m: &usize| {
-            let mark = self.item().work.marks.get(*m);
-            mark.is_some_and(|m| m.at.is_none())
-        };
-        let mut target = self.mark.filter(open).or(self.next_open());
-        if target.is_none() && !self.set().named {
-            target = Some(self.item().work.marks.len());
+        let marks = &self.item().landmarks;
+        let free = |m: &usize| marks.get(*m).is_some_and(|m| m.at().is_none());
+        let mut target = self.mark.filter(free).or(self.item().next_open());
+        if target.is_none() && !self.named() {
+            target = Some(marks.len());
         }
         let Some(target) = target else { return };
         self.remember(None);
-        let marks = &mut self.work().marks;
+        let marks = &mut self.work().landmarks;
         if target == marks.len() {
-            marks.push(Mark::default());
+            marks.push(Mark::Open);
         }
-        marks[target] = placed(at);
-        self.mark = self.next_open().or(Some(target));
+        marks[target] = Mark::At(at);
+        self.mark = self.item().next_open().or(Some(target));
     }
 
     /// Call when the pointer takes hold of a landmark or a point of a curve.
@@ -335,43 +363,48 @@ impl State {
     }
 
     /// Between [`State::grab`] and letting go.
-    pub fn drag_mark(&mut self, mark: usize, at: [f64; 3]) {
-        let at = self.within(at);
-        if let Some(m) = self.work().marks.get_mut(mark) {
-            *m = placed(at);
+    pub fn drag_mark(&mut self, mark: usize, to: [f64; 3]) {
+        let from = self.item().landmarks.get(mark).and_then(|m| m.at());
+        let at = self.within(from.unwrap_or_default(), to);
+        if let Some(m) = self.work().landmarks.get_mut(mark) {
+            *m = Mark::At(at);
         }
     }
 
-    pub fn drag_curve(&mut self, curve: usize, point: usize, at: [f64; 2]) {
-        let [x, y, _] = self.within([at[0], at[1], 0.0]);
-        let work = self.work();
-        let line = if curve == OUTLINE {
-            Some(&mut work.outline)
-        } else {
-            work.traces.get_mut(curve)
+    pub fn drag_curve(&mut self, curve: usize, point: usize, to: [f64; 2]) {
+        let line = self.item().traces.get(curve);
+        let Some([x, y]) = line.and_then(|l| l.get(point)).copied() else {
+            return;
         };
-        if let Some(p) = line.and_then(|l| l.get_mut(point)) {
-            *p = [x, y];
-        }
+        let [x, y, _] = self.within([x, y, 0.0], [to[0], to[1], 0.0]);
+        self.work().traces[curve][point] = [x, y];
     }
 
     /// A step with an arrow key.
     pub fn nudge(&mut self, by: [f64; 3]) {
         let Some(mark) = self.mark else { return };
-        let Some(at) = self.item().work.marks.get(mark).and_then(|m| m.at) else {
+        let Some(at) = self.item().landmarks.get(mark).and_then(|m| m.at()) else {
             return;
         };
-        let to = self.within([0, 1, 2].map(|k| at[k] + by[k]));
+        let to = self.within(at, [0, 1, 2].map(|k| at[k] + by[k]));
         if to != at {
             self.remember(Some(Run::Nudge(mark)));
             self.drag_mark(mark, to);
         }
     }
 
+    /// Semi-landmarks on a curve of the chosen set.
+    pub fn semi(&self, curve: usize) -> usize {
+        self.view().semi.get(curve).copied().unwrap_or(0)
+    }
+
     pub fn set_semi(&mut self, curve: usize, count: usize) {
-        if self.semi[curve] != count {
+        if self.semi(curve) != count {
             self.remember(Some(Run::Semi(curve)));
-            self.semi[curve] = count;
+            let view = self.views.get_mut(&self.sets[self.set].id);
+            if let Some(semi) = view.and_then(|v| v.semi.get_mut(curve)) {
+                *semi = count;
+            }
         }
     }
 
@@ -380,29 +413,36 @@ impl State {
         self.drag_mark(mark, at);
     }
 
-    /// Takes a landmark away again. In a file without named landmarks the later ones move up.
+    /// Takes a landmark away again. Where nobody has said which there are, the later ones move
+    /// up.
     pub fn remove_mark(&mut self, mark: usize) {
-        let Some(m) = self.item().work.marks.get(mark) else {
-            return;
-        };
-        if *m == Mark::default() {
+        if self
+            .item()
+            .landmarks
+            .get(mark)
+            .is_none_or(|m| *m == Mark::Open)
+        {
             return;
         }
         self.remember(None);
-        if self.set().named {
-            self.work().marks[mark] = Mark::default();
+        if self.named() {
+            self.work().landmarks[mark] = Mark::Open;
             self.mark = Some(mark);
         } else {
-            self.work().marks.remove(mark);
+            self.work().landmarks.remove(mark);
             self.mark = None;
         }
     }
 
     pub fn set_absent(&mut self, mark: usize, absent: bool) {
-        if mark < self.item().work.marks.len() {
+        if mark < self.item().landmarks.len() {
             self.remember(None);
-            self.work().marks[mark] = Mark { at: None, absent };
-            self.mark = if absent { self.next_open() } else { Some(mark) };
+            self.work().landmarks[mark] = if absent { Mark::Absent } else { Mark::Open };
+            self.mark = if absent {
+                self.item().next_open()
+            } else {
+                Some(mark)
+            };
         }
     }
 
@@ -430,54 +470,100 @@ impl State {
 
     /// Goes to the specimen of a step, so that the user sees what changes.
     fn exchange(&mut self, step: Step) -> Step {
-        self.choose_set(step.set);
+        if let Some(set) = self.sets.iter().position(|s| s.id == step.set) {
+            self.choose_set(set);
+        }
         self.choose(step.item);
-        let work = std::mem::replace(self.work(), step.work);
-        let semi = std::mem::replace(&mut self.semi, step.semi);
-        let marks = &self.item().work.marks;
-        if *marks != work.marks {
-            let changed = (0..marks.len()).find(|i| marks.get(*i) != work.marks.get(*i));
-            self.mark = changed.or(self.next_open());
+        let work = Work::of(self.item());
+        let entry = self.work();
+        entry.landmarks = step.work.landmarks;
+        entry.traces = step.work.traces;
+        let mut semi = step.semi;
+        if let Some(view) = self.views.get_mut(&step.set) {
+            std::mem::swap(&mut view.semi, &mut semi);
+        }
+        let marks = &self.item().landmarks;
+        if *marks != work.landmarks {
+            let changed = (0..marks.len()).find(|i| marks.get(*i) != work.landmarks.get(*i));
+            self.mark = changed.or(self.item().next_open());
             self.curve = None;
         }
         Step { work, semi, ..step }
     }
 
-    /// Whether a photographed specimen is no longer as it was when the analysis was made.
+    /// Whether a specimen of the chosen set is no longer as the analysis found it.
     pub fn changed(&self, item: usize) -> bool {
-        let (work, entry) = (
-            &self.sets[PHOTOS].items[item].work,
-            &self.study.entries[item],
-        );
-        let marks = work.marks.iter().map(|m| m.at.map(|a| [a[0], a[1]]));
-        !marks.eq(entry.landmarks.iter().copied()) || work.traces != entry.traces
+        let entry = &self.set().entries[item];
+        let before = self.view().before.get(&item);
+        before.is_some_and(|b| b.landmarks != entry.landmarks || b.traces != entry.traces)
+    }
+
+    /// A specimen of the chosen set as the analysis found it.
+    pub fn as_analysed(&self, item: usize) -> Cow<'_, Entry> {
+        let entry = &self.set().entries[item];
+        match self.view().before.get(&item) {
+            Some(before) if self.changed(item) => Cow::Owned(Entry {
+                landmarks: before.landmarks.clone(),
+                traces: before.traces.clone(),
+                ..entry.clone()
+            }),
+            _ => Cow::Borrowed(entry),
+        }
+    }
+
+    /// How many specimens the analysis left out because of a landmark, because of a curve, and
+    /// because all points lie at one place.
+    pub fn left_out(&self) -> [usize; 3] {
+        let mut out = [0; 3];
+        for i in (0..self.set().entries.len()).filter(|i| self.analysed(*i).is_none()) {
+            let entry = self.as_analysed(i);
+            let why = match (entry.complete(), self.untraced(&entry)) {
+                (false, _) => 0,
+                (true, true) => 1,
+                (true, false) => 2,
+            };
+            out[why] += 1;
+        }
+        out
+    }
+
+    /// Whether a curve of the shapes is missing on a specimen of the chosen set.
+    pub fn untraced(&self, entry: &Entry) -> bool {
+        let mut curves = entry.traces.iter().zip(&self.set().curves);
+        curves.any(|(trace, c)| !c.closed && trace.len() < 2)
     }
 
     /// Whether another analysis would come to another result.
     pub fn outdated(&self) -> bool {
-        self.semi != CURVES.map(|c| c.1)
-            || (0..self.sets[PHOTOS].items.len()).any(|i| self.changed(i))
+        let counts = self.set().curves.iter().map(|c| c.count);
+        !counts.eq(self.view().semi.iter().copied())
+            || self.view().before.keys().any(|i| self.changed(*i))
     }
 
-    /// Landmarks and semi-landmarks of a photographed specimen, as an analysis takes them.
-    pub fn configuration(&self, item: usize) -> Vec<Option<[f64; 2]>> {
-        let work = &self.sets[PHOTOS].items[item].work;
-        let marks = work.marks.iter().map(|m| m.at.map(|a| [a[0], a[1]]));
-        let semi = (work.traces.iter().zip(CURVES)).flat_map(|(trace, (_, count))| {
-            let even = evenly(trace, count);
-            (0..count).map(move |k| even.as_ref().map(|e| e[k]))
+    /// Landmarks and semi-landmarks of a specimen of the chosen set on a photograph, as the
+    /// analysis takes them.
+    pub fn configuration(&self, entry: &Entry) -> Vec<Option<[f64; 2]>> {
+        let set = self.set();
+        // Without named landmarks those that someone placed are not part of the shape.
+        let marks = entry.landmarks.iter().take(set.landmarks.len());
+        let marks = marks.map(|m| m.at().map(|a| [a[0], a[1]]));
+        let open = entry.traces.iter().zip(&set.curves);
+        let semi = open.filter(|(_, c)| !c.closed).flat_map(|(trace, c)| {
+            let even = evenly(trace, c.count);
+            (0..c.count).map(move |k| even.as_ref().map(|e| e[k]))
         });
         marks.chain(semi).collect()
     }
 
-    /// Position in the analysis of a photographed specimen.
+    /// Position in the analysis of a specimen.
     pub fn analysed(&self, item: usize) -> Option<usize> {
-        self.study.analysed.iter().position(|i| *i == item)
+        let study = self.set().study.as_ref().ok()?;
+        study.analysed.binary_search(&item).ok()
     }
 
-    /// The outline drawn again from its Fourier coefficients.
-    pub fn outline_again(&self) -> Option<Vec<[f64; 2]>> {
-        let trace = points(&self.item().work.outline);
+    /// A closed curve drawn again from its Fourier coefficients.
+    pub fn outline_again(&self, curve: usize) -> Option<Vec<[f64; 2]>> {
+        let trace = points(self.item().traces.get(curve)?);
         let efa = Efa::from_outline(&trace, self.harmonics)
             .and_then(|e| e.normalized(Normalization::None))
             .ok()?;
@@ -489,46 +575,36 @@ impl State {
     }
 
     pub fn semi_landmarks(&self, curve: usize) -> Option<Vec<[f64; 2]>> {
-        evenly(self.item().work.traces.get(curve)?, self.semi[curve])
+        evenly(self.item().traces.get(curve)?, self.semi(curve))
+    }
+}
+
+impl View {
+    fn new(set: &Set) -> Self {
+        // The first on the sheet, so that this begins at its top.
+        let groups = set.by_value(set.grouping());
+        let first = groups.iter().find_map(|g| g.members.first());
+        Self {
+            selected: first.copied().unwrap_or(0),
+            semi: set.curves.iter().map(|c| c.count).collect(),
+            before: HashMap::new(),
+            versions: HashMap::new(),
+        }
     }
 }
 
 impl Work {
-    pub fn placed(&self) -> usize {
-        self.marks.iter().filter(|m| m.at.is_some()).count()
+    fn of(entry: &Entry) -> Self {
+        Self {
+            landmarks: entry.landmarks.clone(),
+            traces: entry.traces.clone(),
+        }
     }
+}
 
-    pub fn complete(&self) -> bool {
-        self.placed() == self.marks.len()
-    }
-
-    /// The landmarks still to be placed.
-    pub fn open(&self) -> impl Iterator<Item = usize> {
-        let open = |m: &Mark| m.at.is_none() && !m.absent;
-        (0..self.marks.len()).filter(move |i| open(&self.marks[*i]))
-    }
-
-    pub fn next_open(&self) -> Option<usize> {
-        self.open().next()
-    }
-
-    /// The landmarks that were looked for and are not there.
-    pub fn absent(&self) -> impl Iterator<Item = usize> {
-        (0..self.marks.len()).filter(|i| self.marks[*i].absent)
-    }
-
-    /// In the units of the picture or model. `None` until every landmark is placed, since it
-    /// would not be comparable.
-    pub fn centroid_size(&self) -> Option<f64> {
-        let all: Option<Vec<f64>> = self
-            .marks
-            .iter()
-            .map(|m| m.at)
-            .collect::<Option<Vec<_>>>()
-            .map(|all| all.concat());
-        let all = modan3_core::shape::Points::new(3, all?).ok()?;
-        (all.len() > 1).then(|| all.centroid_size())
-    }
+/// What a landmark is called that nobody has named.
+pub fn numbered(mark: usize) -> String {
+    format!("랜드마크 {}", mark + 1)
 }
 
 /// Points at equal distances along a trace.
@@ -537,35 +613,29 @@ fn evenly(trace: &[[f64; 2]], count: usize) -> Option<Vec<[f64; 2]>> {
     Some(even.iter().map(|p| [p[0], p[1]]).collect())
 }
 
-fn placed(at: [f64; 3]) -> Mark {
-    Mark {
-        at: Some(at),
-        absent: false,
-    }
-}
-
-fn flat(at: Option<[f64; 2]>) -> Mark {
-    at.map_or(Mark::default(), |[x, y]| placed([x, y, 0.0]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where the invented sets are if nothing else is open.
+    const SCANS: usize = 2;
+    /// The closed curve.
+    const OUTLINE: usize = 2;
 
     #[test]
     fn placing_goes_on_to_the_next_open_landmark() {
         let mut s = State::new(None);
         s.choose(13);
-        assert_eq!((s.mark, s.item().work.placed()), (Some(9), 16));
+        assert_eq!((s.mark, s.item().placed()), (Some(9), 16));
         s.place([1.0, 2.0, 0.0]);
-        assert_eq!((s.mark, s.item().work.placed()), (Some(15), 17));
-        assert!(s.item().work.centroid_size().is_none());
+        assert_eq!((s.mark, s.item().placed()), (Some(15), 17));
+        assert!(s.item().size().is_none());
         s.place([3.0, 4.0, 0.0]);
-        assert!(s.item().work.complete() && s.item().work.centroid_size().is_some());
+        assert!(s.item().complete() && s.item().size().is_some());
         // All are there: another click must not add or move one.
-        let before = s.item().work.clone();
+        let before = Work::of(s.item());
         s.place([5.0, 6.0, 0.0]);
-        assert_eq!(s.item().work, before);
+        assert_eq!(Work::of(s.item()), before);
     }
 
     #[test]
@@ -573,21 +643,26 @@ mod tests {
         let mut s = State::new(None);
         s.choose(13);
         s.set_absent(9, true);
-        assert_eq!((s.mark, s.next_open()), (Some(15), Some(15)));
+        assert_eq!((s.mark, s.item().next_open()), (Some(15), Some(15)));
+        assert_eq!((s.item().open(), s.item().absent()), (vec![15], vec![9]));
         s.set_absent(9, false);
-        assert_eq!((s.mark, s.next_open()), (Some(9), Some(9)));
+        assert_eq!((s.mark, s.item().next_open()), (Some(9), Some(9)));
     }
 
     #[test]
-    fn a_missing_landmark_is_expected_close_to_where_it_is() {
+    fn missing_landmarks_are_expected_close_to_where_they_are() {
         let mut s = State::new(None);
         for item in [4, 11] {
             s.choose(item);
+            let at = [3, 17].map(|m| s.item().landmarks[m].at().unwrap());
             s.remove_mark(3);
-            let at = s.item().work.marks[17].at.unwrap();
             s.remove_mark(17);
-            let [x, y] = s.expected(17).unwrap();
-            assert!((x - at[0]).hypot(y - at[1]) < 15.0, "{x} {y} {at:?}");
+            let expected = s.expected();
+            for (m, at) in [3, 17].into_iter().zip(at) {
+                let [x, y] = expected[m].unwrap();
+                assert!((x - at[0]).hypot(y - at[1]) < 20.0, "{x} {y} {at:?}");
+            }
+            assert_eq!(expected.iter().flatten().count(), 2);
         }
     }
 
@@ -595,19 +670,19 @@ mod tests {
     fn undo_and_redo_go_back_to_the_specimen_that_changed() {
         let mut s = State::new(None);
         s.choose(5);
-        let start = s.item().work.clone();
+        let start = Work::of(s.item());
         s.move_mark(3, [10.0, 20.0, 0.0]);
         s.remove_mark(4);
         assert!(s.changed(5) && s.outdated() && !s.changed(8));
         s.choose(8);
         s.undo();
-        assert_eq!((s.set().selected, s.mark), (5, Some(4)));
-        assert_eq!(s.item().work.marks[3].at, Some([10.0, 20.0, 0.0]));
+        assert_eq!((s.selected(), s.mark), (5, Some(4)));
+        assert_eq!(s.item().landmarks[3].at(), Some([10.0, 20.0, 0.0]));
         s.undo();
-        assert!(s.item().work == start && !s.can_undo() && !s.outdated());
+        assert!(Work::of(s.item()) == start && !s.can_undo() && !s.outdated());
         s.redo();
         s.redo();
-        assert_eq!(s.item().work.placed(), 17);
+        assert_eq!(s.item().placed(), 17);
         assert!(!s.can_redo());
     }
 
@@ -616,47 +691,50 @@ mod tests {
         let mut s = State::new(None);
         s.choose(5);
         s.mark = Some(3);
-        let start = s.item().work.clone();
+        let start = Work::of(s.item());
         for _ in 0..4 {
             s.nudge([1.0, 0.0, 0.0]);
         }
-        let moved = s.item().work.marks[3].at.unwrap()[0] - start.marks[3].at.unwrap()[0];
-        assert!((moved - 4.0).abs() < 1e-9);
+        let x = |w: &Work| w.landmarks[3].at().unwrap()[0];
+        assert!((x(&Work::of(s.item())) - x(&start) - 4.0).abs() < 1e-9);
         s.mark = Some(4);
         s.nudge([0.0, -1.0, 0.0]);
         s.undo();
         s.undo();
-        assert!(s.item().work == start && !s.can_undo());
+        assert!(Work::of(s.item()) == start && !s.can_undo());
     }
 
     #[test]
     fn semi_landmarks_and_the_outline_follow_a_dragged_point() {
         let mut s = State::new(None);
-        let (semi, outline) = (s.semi_landmarks(0).unwrap(), s.outline_again().unwrap());
-        assert_eq!(semi.len(), CURVES[0].1);
+        let (semi, outline) = (s.semi_landmarks(0), s.outline_again(OUTLINE));
+        assert_eq!(semi.as_ref().unwrap().len(), s.set().curves[0].count);
         s.grab();
         s.drag_curve(0, 12, [450.0, 100.0]);
         s.drag_curve(OUTLINE, 0, [450.0, 100.0]);
-        assert!(s.semi_landmarks(0).unwrap() != semi);
-        assert!(s.outline_again().unwrap() != outline);
+        assert!(s.semi_landmarks(0) != semi);
+        assert!(
+            s.outline_again(OUTLINE)
+                .is_some_and(|again| Some(again) != outline)
+        );
         s.undo();
-        assert!(s.semi_landmarks(0).unwrap() == semi);
+        assert!(s.semi_landmarks(0) == semi);
     }
 
     #[test]
     fn the_number_of_semi_landmarks_is_one_for_all_and_can_be_undone() {
         let mut s = State::new(None);
-        let count = CURVES[0].1;
+        let count = s.set().curves[0].count;
         s.set_semi(0, count + 1);
         s.set_semi(0, count + 2);
         s.choose(7);
         assert_eq!(s.semi_landmarks(0).unwrap().len(), count + 2);
         assert!(s.outdated());
         s.undo();
-        assert_eq!(s.semi, [count, CURVES[1].1]);
+        assert_eq!(s.semi(0), count);
         assert!(!s.can_undo() && !s.outdated());
         s.redo();
-        assert_eq!(s.semi[0], count + 2);
+        assert_eq!(s.semi(0), count + 2);
     }
 
     #[test]
@@ -665,12 +743,66 @@ mod tests {
         s.choose(5);
         s.grab();
         s.drag_mark(3, [-20.0, 5000.0, 0.0]);
-        assert_eq!(s.item().work.marks[3].at, Some([0.0, 1100.0, 0.0]));
+        assert_eq!(s.item().landmarks[3].at(), Some([0.0, 1100.0, 0.0]));
         s.drag_curve(0, 4, [1e9, -1.0]);
-        assert_eq!(s.item().work.traces[0][4], [900.0, 0.0]);
-        assert!(!s.accepts([10.0, 1100.5, 0.0]) && s.accepts([10.0, 1100.0, 0.0]));
+        assert_eq!(s.item().traces[0][4], [900.0, 0.0]);
+        assert!(!s.accepts(1, 1100.5) && s.accepts(1, 1100.0) && !s.accepts(0, -0.5));
         s.choose_set(SCANS);
-        assert!(s.accepts([-20.0, 5000.0, 3.0]));
+        assert!(s.accepts(0, -20.0) && s.accepts(1, 5000.0) && s.accepts(2, 3.0));
+    }
+
+    #[test]
+    fn a_landmark_beside_the_picture_moves_in_one_direction_at_a_time() {
+        let mut s = State::new(None);
+        s.choose(5);
+        s.sets[s.set].entries[5].landmarks[3] = Mark::At([-75.0, 600.0, 0.0]);
+        s.mark = Some(3);
+        let at = |s: &State| s.item().landmarks[3].at().unwrap();
+        s.nudge([0.0, -1.0, 0.0]);
+        assert_eq!(at(&s), [-75.0, 599.0, 0.0]);
+        s.nudge([1.0, 0.0, 0.0]);
+        s.nudge([-5.0, 0.0, 0.0]);
+        assert_eq!(at(&s), [-74.0, 599.0, 0.0]);
+        s.move_mark(3, [-74.0, 650.0, 0.0]);
+        assert_eq!(at(&s), [-74.0, 650.0, 0.0]);
+        s.move_mark(3, [20.0, 650.0, 0.0]);
+        s.move_mark(3, [-74.0, 650.0, 0.0]);
+        assert_eq!(at(&s), [0.0, 650.0, 0.0]);
+    }
+
+    #[test]
+    fn a_landmark_beside_the_end_of_a_curve_does_not_hide_where_the_others_are() {
+        let mut s = State::new(None);
+        s.choose(5);
+        s.remove_mark(9);
+        let (set, first) = (s.set, s.set().landmarks.len());
+        let before = s.expected()[9].unwrap();
+        // In the mean the first curve begins on this landmark, here it does not quite.
+        let study = s.sets[set].study.as_mut().unwrap();
+        study.mean[first] = study.mean[2];
+        let there = s.expected()[9].unwrap();
+        assert!((0..2).all(|k| (there[k] - before[k]).abs() < 40.0));
+    }
+
+    #[test]
+    fn what_the_analysis_left_out_is_counted_by_the_reason() {
+        let mut s = State::new(None);
+        let unfinished = s.set().entries.iter().filter(|e| !e.complete()).count();
+        assert_eq!(s.left_out(), [unfinished, 0, 0]);
+        // A change since then does not count.
+        s.choose(5);
+        s.remove_mark(9);
+        assert_eq!(s.left_out(), [unfinished, 0, 0]);
+        let set = s.set;
+        s.sets[set].entries[7].traces[0].clear();
+        assert!(s.untraced(&s.set().entries[7]));
+        s.sets[set]
+            .study
+            .as_mut()
+            .unwrap()
+            .analysed
+            .retain(|i| ![7, 8].contains(i));
+        assert_eq!(s.left_out(), [unfinished, 1, 1]);
     }
 
     #[test]
@@ -678,28 +810,61 @@ mod tests {
         let mut s = State::new(None);
         s.choose(9);
         s.move_mark(3, [300.0, 200.0, 0.0]);
-        let shape = s.configuration(9);
-        assert_eq!(
-            (shape.len(), shape[3]),
-            (s.study.mean.len(), Some([300.0, 200.0]))
-        );
+        let shape = s.configuration(s.item());
+        let mean = &s.set().study.as_ref().unwrap().mean;
+        assert_eq!((shape.len(), shape[3]), (mean.len(), Some([300.0, 200.0])));
         s.remove_mark(3);
-        assert_eq!(s.configuration(9)[3], None);
-        let own = s.configuration(5).into_iter().flatten().collect::<Vec<_>>();
-        let entry = s.study.entries[5].configuration().unwrap();
-        assert_eq!(own.concat(), entry.coords());
+        assert_eq!(s.configuration(s.item())[3], None);
+        for item in [5, 9] {
+            // The analysis still has it where it was.
+            let entry = s.as_analysed(item);
+            let own = s.configuration(&entry).into_iter().flatten();
+            let there = s.set().configuration(&entry).unwrap();
+            assert_eq!(own.collect::<Vec<_>>().concat(), there.coords());
+        }
+        assert!(s.as_analysed(9).landmarks[3].at().is_some());
     }
 
     #[test]
-    fn an_opened_file_takes_as_many_landmarks_as_are_clicked() {
-        let mut s = State::new(Some("scan.obj".to_owned()));
-        assert!(s.set().solid && s.screen == Screen::Landmarks);
+    fn where_nobody_has_named_landmarks_there_is_always_one_more() {
+        let mut s = State::new(None);
+        s.choose_set(SCANS);
+        s.sets[SCANS].landmarks.clear();
+        s.sets[SCANS].entries[0].landmarks.clear();
         for i in 0..3 {
             s.place([f64::from(i), 0.0, 0.0]);
         }
         s.remove_mark(1);
-        assert_eq!(s.item().work.marks.len(), 2);
+        assert_eq!(s.item().landmarks.len(), 2);
         s.undo();
-        assert_eq!(s.item().work.marks.len(), 3);
+        assert_eq!(s.item().landmarks.len(), 3);
+    }
+
+    #[test]
+    fn a_library_comes_before_the_rest_and_replaces_an_earlier_one() {
+        let mut s = State::new(None);
+        let example = s.set().id;
+        s.choose(5);
+        s.remove_mark(1);
+        s.import(modan3_study::demo(), false);
+        assert_eq!((s.sets.len(), s.imported(), s.set().id), (6, 3, example));
+        assert_eq!((s.set, s.selected()), (4, 5));
+        assert!(s.starts_part(3) && !s.starts_part(0) && s.holds_sets(3));
+        s.import(modan3_study::demo(), true);
+        assert_eq!((s.sets.len(), s.set), (6, 1));
+        s.choose(8);
+        s.remove_mark(2);
+        // What belongs to a set that is gone cannot be undone; the rest still can.
+        s.import(modan3_study::demo(), true);
+        assert_eq!((s.set, s.selected()), (1, 0));
+        s.undo();
+        assert_eq!(
+            (s.set().id, s.selected(), s.can_undo()),
+            (example, 5, false)
+        );
+        // A library without anything in it leaves only the example.
+        s.choose_set(1);
+        s.import(Vec::new(), true);
+        assert_eq!((s.sets.len(), s.set().id), (3, example));
     }
 }

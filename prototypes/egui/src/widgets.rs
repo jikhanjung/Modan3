@@ -1,9 +1,12 @@
 //! The few controls the screens are made of. Each is drawn into a rectangle the screen chooses.
 
+use std::sync::Arc;
+
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
-    self, Align, Color32, Context, FontId, Frame, Id, Margin, Painter, Pos2, Rect, Response, Role,
-    Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, Vec2, WidgetInfo, pos2, vec2,
+    self, Align, Color32, Context, CursorIcon, FontId, Frame, Galley, Id, Margin, Painter, Popup,
+    Pos2, Rect, Response, Role, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, Vec2,
+    WidgetInfo, pos2, vec2,
 };
 
 use crate::theme::{self, BODY, DARK_ON_MOUNT, regular, strong};
@@ -38,6 +41,189 @@ pub fn text_within(
     let rect = Rect::from_min_size(pos, galley.size());
     p.galley(pos, galley, color);
     rect
+}
+
+/// A name that the user gave, in one line or in as many as it needs up to `rows`, which is not
+/// more than two. What does not fit then is left out in its middle, since names differ at their
+/// ends, and the whole name is shown when the pointer is on it. `at` is the middle of the first
+/// line. Returns where the letters are.
+#[allow(clippy::too_many_arguments)]
+pub fn name(
+    ui: &Ui,
+    at: Pos2,
+    align: Align,
+    width: f32,
+    rows: usize,
+    words: &str,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    name_beside(ui, at, align, [width; 2], rows, words, font, color)
+}
+
+/// The same where something stands beside one of the lines, so that they have different widths.
+#[allow(clippy::too_many_arguments)]
+pub fn name_beside(
+    ui: &Ui,
+    at: Pos2,
+    align: Align,
+    widths: [f32; 2],
+    rows: usize,
+    words: &str,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    let (rect, whole) = name_on(ui.painter(), at, align, widths, rows, words, font, color);
+    if !whole {
+        let id = (ui.scope_id()).with(("name", words, at.x as i32, at.y as i32));
+        ui.interact(rect, id, Sense::hover()).on_hover_text(words);
+    }
+    rect
+}
+
+/// The same where the pointer cannot ask for more. Says too whether all of the name is there.
+#[allow(clippy::too_many_arguments)]
+pub fn name_on(
+    p: &Painter,
+    at: Pos2,
+    align: Align,
+    widths: [f32; 2],
+    rows: usize,
+    words: &str,
+    font: FontId,
+    color: Color32,
+) -> (Rect, bool) {
+    let (galley, whole) = name_lines(p, widths, rows, words, &font, color);
+    let pos = anchored(p, at, align, &galley, font.size);
+    let rect = Rect::from_min_size(pos, galley.size());
+    p.galley(pos, galley, color);
+    (rect, whole)
+}
+
+/// How many lines [`name`] takes.
+pub fn name_rows(p: &Painter, width: f32, rows: usize, words: &str, font: &FontId) -> usize {
+    let galley = name_lines(p, [width; 2], rows, words, font, Color32::WHITE).0;
+    galley.rows.len()
+}
+
+/// Height of a line of text of this size.
+pub fn line_height(size: f32) -> f32 {
+    if size < BODY {
+        16.0
+    } else {
+        (4.0 * (size / 3.0).round()).max(20.0)
+    }
+}
+
+/// The lines, and whether they hold all of the name.
+fn name_lines(
+    p: &Painter,
+    widths: [f32; 2],
+    rows: usize,
+    words: &str,
+    font: &FontId,
+    color: Color32,
+) -> (Arc<Galley>, bool) {
+    let lay = |words: String| {
+        let mut job = LayoutJob::simple(words, font.clone(), color, f32::INFINITY);
+        for section in &mut job.sections {
+            section.format.line_height = (rows > 1).then(|| line_height(font.size));
+        }
+        p.layout_job(job)
+    };
+    let words = words.replace(char::is_control, " ");
+    let all = lay(words.clone());
+    let row = all.rows.first().filter(|_| all.size().x > widths[0]);
+    let Some(row) = row else {
+        return (all, true);
+    };
+    let letters = Letters {
+        all: words.chars().collect(),
+        edges: (row.glyphs.iter().map(|g| g.pos.x))
+            .chain([row.size.x])
+            .collect(),
+    };
+    let dots = width(p, "…", font.clone());
+    if rows < 2 {
+        let (first, last) = letters.shortened(widths[0], dots);
+        return (lay(format!("{first}…{last}")), false);
+    }
+    if let Some((first, second)) = letters.in_two(widths) {
+        return (lay(format!("{first}\n{second}")), true);
+    }
+    let (first, second) = letters.shortened_in_two(widths, dots);
+    (lay(format!("{first}\n…{second}")), false)
+}
+
+/// A name that is wider than the room there is for it.
+struct Letters {
+    all: Vec<char>,
+    /// Where each letter begins and the last one ends.
+    edges: Vec<f32>,
+}
+
+impl Letters {
+    /// The letters of a part without the blanks at its ends, and how wide they are.
+    fn part(&self, from: usize, to: usize) -> (String, f32) {
+        let blank = |i: &usize| self.all[*i].is_whitespace();
+        let from = (from..to).find(|i| !blank(i)).unwrap_or(to);
+        let to = (from..to).rev().find(|i| !blank(i)).map_or(from, |i| i + 1);
+        let letters = self.all[from..to].iter().collect();
+        let edge = |i: usize| self.edges.get(i).or(self.edges.last()).copied();
+        let wide = edge(to).unwrap_or(0.0) - edge(from).unwrap_or(0.0);
+        (letters, wide)
+    }
+
+    /// Two lines of about the same length, if both fit. They part between two words if that is
+    /// possible, or else beside a hyphen or the like, and no word stands alone in the second.
+    fn in_two(&self, widths: [f32; 2]) -> Option<(String, String)> {
+        let count = self.all.len();
+        let mark = |c: char| matches!(c, '-' | '_' | '/' | ',' | '.' | ':');
+        let lines = (1..count).filter_map(|k| {
+            let ((first, a), (second, b)) = (self.part(0, k), self.part(k, count));
+            if a > widths[0] || b > widths[1] {
+                return None;
+            }
+            let (before, after) = (self.all[k - 1], self.all[k]);
+            let torn = if before.is_whitespace() || after.is_whitespace() {
+                0.0
+            } else if mark(before) {
+                0.6
+            } else if mark(after) {
+                0.7
+            } else {
+                2.0
+            };
+            let alone = !second.contains(char::is_whitespace) && b < 0.4 * a;
+            let cost = torn + if alone { 0.8 } else { 0.0 } + (a - b).abs() / widths[1];
+            Some((cost, first, second))
+        });
+        let best = lines.min_by(|a, b| a.0.total_cmp(&b.0))?;
+        Some((best.1, best.2))
+    }
+
+    /// A full line of the beginning, and one of the end after an ellipsis.
+    fn shortened_in_two(&self, widths: [f32; 2], dots: f32) -> (String, String) {
+        let count = self.all.len();
+        let mut first = (1..count).rev().map(|k| (k, self.part(0, k)));
+        let first = first.find(|(_, part)| part.1 <= widths[0]);
+        let (k, first) = first.unwrap_or_default();
+        let mut rest = (k + 1..=count).map(|k| self.part(k, count));
+        let second = rest.find(|part| dots + part.1 <= widths[1]);
+        (first.0, second.unwrap_or_default().0)
+    }
+
+    /// As much of the beginning as of the end, to stand in one line with an ellipsis between.
+    fn shortened(&self, width: f32, dots: f32) -> (String, String) {
+        let count = self.all.len();
+        let mut parts = (0..count).rev().map(|kept| {
+            let tail = self.part(count - kept / 2, count);
+            (self.part(0, kept.div_ceil(2)), tail)
+        });
+        let fitting = parts.find(|(a, b)| a.1 + dots + b.1 <= width);
+        let (first, last) = fitting.unwrap_or_default();
+        (first.0, last.0)
+    }
 }
 
 /// The first of several wordings that fits, or else the last: what matters least is left out as a
@@ -76,7 +262,7 @@ fn place(
     text: String,
     font: FontId,
     color: Color32,
-) -> (Pos2, std::sync::Arc<egui::Galley>) {
+) -> (Pos2, Arc<Galley>) {
     let size = font.size;
     // A name without a space can only be cut within a word.
     let break_anywhere = !text.trim().contains(' ');
@@ -88,13 +274,18 @@ fn place(
         overflow_character: Some('…'),
     };
     let galley = p.layout_job(job);
+    (anchored(p, at, align, &galley, size), galley)
+}
+
+/// Where to paint letters of this size so that the first line is centred on `at.y`.
+fn anchored(p: &Painter, at: Pos2, align: Align, galley: &Galley, size: f32) -> Pos2 {
     let baseline = galley.rows.first().map_or(0.0, |row| {
         row.pos.y + row.glyphs.first().map_or(0.0, |g| g.pos.y)
     });
     let scale = p.pixels_per_point();
     let pixel = |v: f32| (v * scale).round() / scale;
     let x = at.x - align.to_factor() * galley.size().x;
-    (pos2(pixel(x), pixel(at.y + 0.34 * size) - baseline), galley)
+    pos2(pixel(x), pixel(at.y + 0.34 * size) - baseline)
 }
 
 pub fn width(p: &Painter, text: &str, font: FontId) -> f32 {
@@ -235,6 +426,93 @@ fn segment(ui: &Ui, label: &str) -> f32 {
     (width(ui.painter(), label, strong(BODY)) + 22.0).ceil()
 }
 
+/// One of a few names side by side as [`segmented`], or if there are more than three, or if they
+/// do not fit into `most`, a menu. `at` is the right end at half height.
+pub fn choice(ui: &Ui, at: Pos2, most: f32, labels: &[&str], chosen: &mut usize) -> Rect {
+    let width = segmented_width(ui, labels);
+    if labels.len() <= 3 && width <= most {
+        return segmented(ui, at - vec2(width, 0.0), None, labels, chosen);
+    }
+    let longest = labels.iter().map(|l| segment(ui, l)).fold(0.0, f32::max);
+    let width = (longest + 20.0)
+        .clamp(96.0, 200.0_f32.max(0.4 * most))
+        .min(most);
+    let size = vec2(width, CONTROL);
+    let rect = Rect::from_min_size(at - vec2(width, CONTROL / 2.0), size);
+    menu(ui, rect, labels, chosen);
+    rect
+}
+
+/// A button with the chosen one of many, which opens the list of them.
+pub fn menu(ui: &Ui, rect: Rect, labels: &[&str], chosen: &mut usize) {
+    const ROW: f32 = 28.0;
+    let t = theme::of(ui.ctx());
+    let r = ui.interact(rect, ui.scope_id().with(("menu", labels)), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, 6.0, if r.hovered() { t.hover } else { t.raised });
+    p.rect_stroke(rect, 6.0, Stroke::new(1.0, t.line), StrokeKind::Inside);
+    let now = labels.get(*chosen).copied().unwrap_or_default();
+    let at = rect.left_center() + vec2(12.0, 0.0);
+    let font = regular(BODY);
+    name(
+        ui,
+        at,
+        Align::Min,
+        rect.width() - 44.0,
+        1,
+        now,
+        font,
+        t.text,
+    );
+    let arrow = rect.right_center() - vec2(16.0, 0.0);
+    draw_icon(p, arrow, Icon::Down, t.quiet);
+    focus_ring(ui, &r, rect, 6.0);
+    describe(&r, Role::ComboBox, now, None);
+    Popup::menu(&r).gap(4.0).show(|ui| {
+        let width = rect.width().max(160.0) - 20.0;
+        ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for (i, label) in labels.iter().enumerate() {
+                let (row, r) = ui.allocate_exact_size(vec2(width, ROW), Sense::click());
+                let back = row.expand2(vec2(6.0, 0.0));
+                if r.hovered() || r.has_focus() {
+                    ui.painter().rect_filled(back, 6.0, t.hover);
+                }
+                let on = i == *chosen;
+                let font = if on { strong(BODY) } else { regular(BODY) };
+                let at = row.left_center();
+                name(ui, at, Align::Min, width, 1, label, font, t.text);
+                describe(&r, Role::MenuItem, label, Some(on));
+                if r.clicked() {
+                    *chosen = i;
+                }
+            }
+        });
+    });
+}
+
+/// Words to press that show more.
+pub fn link(ui: &Ui, at: Pos2, words: &str) -> Response {
+    let t = theme::of(ui.ctx());
+    let r = text(ui.painter(), at, Align::Min, words, regular(BODY), t.text);
+    let touch = Rect::from_center_size(r.center(), vec2(r.width(), 28.0));
+    let response = ui.interact(touch, ui.scope_id().with(("link", words)), Sense::click());
+    let ink = if response.hovered() { t.text } else { t.edge };
+    ui.painter()
+        .hline(r.x_range(), at.y + 10.0, Stroke::new(1.0, ink));
+    focus_ring(ui, &response, r.expand(2.0), 4.0);
+    describe(&response, Role::Button, words, None);
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// How far something is, from 0 to 1.
+pub fn progress(p: &Painter, rect: Rect, share: f32, t: &theme::Theme) {
+    p.rect_filled(rect, 2.0, t.track);
+    let done = rect.width() * share.clamp(0.0, 1.0);
+    if done > 0.0 {
+        p.rect_filled(rect.with_max_x(rect.left() + done), 2.0, t.hand);
+    }
+}
+
 /// Returns the space it took; `at` is the left end at half height.
 pub fn check(ui: &Ui, at: Pos2, label: &str, on: &mut bool) -> Rect {
     let t = theme::of(ui.ctx());
@@ -357,7 +635,8 @@ fn field_box(ui: &Ui, rect: Rect, focused: bool, hovered: bool) {
     p.rect(rect, 6.0, t.well, stroke, StrokeKind::Inside);
 }
 
-pub fn search(ui: &mut Ui, rect: Rect, query: &mut String, hint: &str) {
+/// `hints` say what it looks at, the first that fits.
+pub fn search(ui: &mut Ui, rect: Rect, query: &mut String, hints: &[&str]) {
     let t = theme::of(ui.ctx());
     let id = ui.scope_id().with("search");
     let focused = ui.memory(|m| m.has_focus(id));
@@ -366,6 +645,7 @@ pub fn search(ui: &mut Ui, rect: Rect, query: &mut String, hint: &str) {
     draw_icon(ui.painter(), icon, Icon::Search, t.quiet);
     let end = if query.is_empty() { 8.0 } else { 32.0 };
     let inner = Rect::from_min_max(rect.min + vec2(32.0, 1.0), rect.max - vec2(end, 1.0));
+    let hint = fitting(ui.painter(), inner.width() - 4.0, &regular(BODY), hints);
     ui.put(inner, bare_edit(query, id).hint_text(hint));
     if !query.is_empty() {
         let at = rect.right_center() - vec2(16.0, 0.0);
@@ -641,6 +921,50 @@ mod tests {
         assert_eq!(reveal(0.0, 100.0, 28.0, 3), 28.0);
         assert_eq!(reveal(56.0, 100.0, 28.0, 1), 28.0);
         assert_eq!(reveal(56.0, 100.0, 28.0, 4), 56.0);
+    }
+
+    /// Every letter as wide as 1.
+    fn letters(name: &str) -> Letters {
+        let all: Vec<char> = name.chars().collect();
+        let edges = (0..=all.len()).map(|i| i as f32).collect();
+        Letters { all, edges }
+    }
+
+    #[test]
+    fn a_name_in_two_lines_is_parted_where_it_can_be_read() {
+        for (name, width, first, second) in [
+            ("scan 2024 east side 05", 16.0, "scan 2024", "east side 05"),
+            // The number would stand alone behind the longest line that fits.
+            (
+                "Estaingia 202406-12-east 03",
+                24.0,
+                "Estaingia",
+                "202406-12-east 03",
+            ),
+            ("202406-12-east-side", 12.0, "202406-12-", "east-side"),
+            ("Estaingiabilobata", 9.0, "Estaingi", "abilobata"),
+        ] {
+            let lines = letters(name).in_two([width; 2]).unwrap_or_default();
+            assert_eq!((lines.0.as_str(), lines.1.as_str()), (first, second));
+        }
+        assert!(letters("Estaingia bilobata").in_two([8.0; 2]).is_none());
+        let lines = letters("Estaingia 2024 east 03").in_two([9.0, 14.0]);
+        assert_eq!(lines.unwrap_or_default().1, "2024 east 03");
+    }
+
+    #[test]
+    fn a_shortened_name_uses_all_of_its_room_and_keeps_both_ends() {
+        let name = letters("Estaingia bilobata 2024-06-12 right 03");
+        let (first, second) = name.shortened_in_two([15.0; 2], 1.0);
+        assert_eq!(
+            (first.as_str(), second.as_str()),
+            ("Estaingia bilob", "06-12 right 03")
+        );
+        let (first, second) = name.shortened(15.0, 1.0);
+        assert_eq!((first.as_str(), second.as_str()), ("Estaing", "ight 03"));
+        // Where there is no room at all nothing breaks.
+        assert_eq!(name.shortened_in_two([0.5; 2], 1.0).1, "");
+        assert_eq!(name.shortened(0.5, 1.0).0, "");
     }
 
     #[test]

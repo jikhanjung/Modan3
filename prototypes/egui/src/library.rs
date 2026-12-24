@@ -1,61 +1,122 @@
 //! The specimens of a data set: contact sheet, table, and the one that is chosen.
 
+use std::rc::Rc;
+
 use eframe::egui::{
     Align, Color32, Id, Key, Modifiers, Painter, Pos2, Rect, Role, ScrollArea, Sense, Stroke,
-    StrokeKind, Ui, Vec2, pos2, vec2,
+    StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
-use glam::{Quat, Vec3};
-use modan3_demo::LANDMARK_NAMES;
+use glam::Vec3;
+use modan3_study::{Entry, Group, Mark, Set, Unit};
 
 use crate::draw::{self, Map};
-use crate::pictures::{Want, frame};
+use crate::models::{Look as Turned, Place, want};
+use crate::pictures::{Loaded, framed};
 use crate::scene::Camera;
-use crate::state::{By, Item, Screen, State};
+use crate::state::{Marks, Screen, State};
 use crate::theme::{
     self, BODY, HEAD, LANDMARK_ON_MOUNT, SMALL, TITLE, Theme, italic, regular, strong,
     strong_italic,
 };
-use crate::widgets::{self, CONTROL, Icon, Kind, text, text_within};
-use crate::{App, PAD, note, side_panel, sides};
+use crate::widgets::{self, CONTROL, Kind, text};
+use crate::{App, PAD, note, note_height, side_panel, sides};
 
 pub struct Look {
-    by: By,
+    /// The variable that sorts the specimens into groups.
+    by: Option<usize>,
     pub table: bool,
     query: String,
-    /// Whether the tree shows the data sets.
-    open: bool,
     /// The row of the table being typed into. It stays even if it no longer matches the search.
     editing: Option<usize>,
     /// The column that the up and down keys keep to, with the specimen they came to last.
     column: Option<(usize, usize)>,
-    /// Where the chosen specimen was last seen: list, table or not, grouping and specimen. If any
-    /// of it changes the list scrolls to it, unless it was clicked there.
-    shown: Option<(usize, bool, By, usize)>,
+    /// Where the chosen specimen was last seen: table or not, grouping and specimen. If any of
+    /// it changes the list scrolls to it, unless it was clicked there.
+    shown: Option<(bool, Option<usize>, usize)>,
+    layout: Option<(Asked, Rc<Layout>)>,
 }
 
-impl Default for Look {
-    fn default() -> Self {
-        Self {
-            by: By::Genus,
-            table: false,
-            query: String::new(),
-            open: true,
-            editing: None,
-            column: None,
-            shown: None,
-        }
-    }
+/// Everything that decides where the specimens stand.
+#[derive(PartialEq, Clone)]
+struct Asked {
+    table: bool,
+    by: Option<usize>,
+    query: String,
+    editing: Option<usize>,
+    /// Of the middle part, and pixels per point.
+    width: [u32; 2],
+    /// Changes of names and of landmarks.
+    changes: [u64; 2],
 }
 
-/// Something in the scrolled part of the middle.
+/// Where the specimens stand below each other.
+struct Layout {
+    groups: Vec<Group>,
+    /// From the top: where, how high and what.
+    blocks: Vec<(f32, f32, Block)>,
+    height: f32,
+    /// Size of a picture on the sheet.
+    photo: Vec2,
+    columns: Columns,
+}
+
 enum Block {
-    /// Group and number of specimens.
-    Heading(usize, usize),
+    /// An index into the groups.
+    Heading(usize),
     Cells(Vec<usize>),
+}
+
+/// The table: left edges, but the size stands at its right one.
+#[derive(Default)]
+struct Columns {
+    left: f32,
+    name: f32,
+    values: Vec<Column>,
+    size: f32,
+    remark: f32,
+    right: f32,
+}
+
+struct Column {
+    variable: usize,
+    left: f32,
+    width: f32,
+    /// Numbers stand at the right edge.
+    align: Align,
+}
+
+impl Column {
+    /// Where the words start or end.
+    fn at(&self) -> f32 {
+        self.left + self.align.to_factor() * self.width
+    }
 }
 
 const MARGIN: f32 = 24.0;
 const ROW: f32 = 36.0;
+/// Between the pictures of the sheet.
+const GAP: f32 = 12.0;
+
+impl Look {
+    pub fn new(set: &Set) -> Self {
+        Self {
+            by: set.grouping(),
+            table: false,
+            query: String::new(),
+            editing: None,
+            column: None,
+            shown: None,
+            layout: None,
+        }
+    }
+}
+
+/// How a specimen belongs to a group.
+pub struct Sign<'a> {
+    pub sign: Option<usize>,
+    pub name: &'a str,
+    pub taxon: bool,
+}
 
 impl App {
     pub fn library(&mut self, ui: &mut Ui, all: Rect) {
@@ -63,84 +124,81 @@ impl App {
         let (tree, rest) = all.split_left_right_at_x(all.left() + left);
         let (middle, detail) = rest.split_left_right_at_x(rest.right() - right);
         widgets::pane(ui, tree, "tree", |ui| self.tree(ui, tree));
+        // Before the sheet: its picture is the first that anyone wants to see.
         widgets::pane(ui, detail, "detail", |ui| self.detail(ui, detail));
         widgets::pane(ui, middle, "specimens", |ui| self.specimens(ui, middle));
     }
 
     fn tree(&mut self, ui: &mut Ui, all: Rect) {
         side_panel(ui, all, true);
-        let t = theme::of(ui.ctx());
-        let mut y = all.top() + 12.0;
-        let mut row = |ui: &Ui, name: &str, above: f32| {
-            let min = pos2(all.left() + 8.0, y + above);
-            let rect = Rect::from_min_size(min, vec2(all.width() - 17.0, CONTROL));
-            y = rect.bottom();
-            (
-                rect,
-                ui.interact(rect, ui.scope_id().with(name), Sense::click()),
-            )
-        };
-        let folder = "캄브리아기 삼엽충";
-        let (rect, r) = row(ui, folder, 0.0);
-        if r.hovered() {
-            ui.painter().rect_filled(rect, 6.0, t.hover);
+        let all = all.with_max_x(all.right() - 1.0);
+        let height = self.opening_height(ui, all.width() - 2.0 * PAD);
+        let (sets, opening) = all.split_top_bottom_at_y(all.bottom() - height);
+        let mut child = ui.new_child(UiBuilder::new().max_rect(sets));
+        let mut chosen = None;
+        ScrollArea::vertical()
+            .id_salt("sets")
+            .auto_shrink(false)
+            .show(&mut child, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                ui.add_space(12.0);
+                for i in 0..self.state.sets.len() {
+                    if self.state.starts_part(i) {
+                        ui.add_space(16.0);
+                    }
+                    if self.set_row(ui, i) {
+                        chosen = Some(i);
+                    }
+                }
+                ui.add_space(12.0);
+            });
+        if let Some(i) = chosen {
+            self.state.choose_set(i);
+            self.follow_set();
         }
-        if r.clicked() {
-            self.library.open = !self.library.open;
-        }
-        let chevron = if self.library.open {
-            Icon::Down
-        } else {
-            Icon::Next
-        };
-        widgets::draw_icon(
-            ui.painter(),
-            rect.left_center() + vec2(14.0, 0.0),
-            chevron,
-            t.quiet,
-        );
-        let at = rect.left_center() + vec2(30.0, 0.0);
-        text(ui.painter(), at, Align::Min, folder, regular(BODY), t.text);
-        widgets::focus_ring(ui, &r, rect.shrink(1.0), 6.0);
-        widgets::describe(&r, Role::DisclosureTriangle, folder, None);
+        widgets::pane(ui, opening, "opening", |ui| self.opening(ui, opening));
+    }
 
-        for i in 0..self.state.sets.len() {
-            let own = !self.state.sets[i].named;
-            if own {
-                let (rect, _) = row(ui, "opened", 16.0);
-                let at = rect.left_center() + vec2(30.0, 0.0);
-                let ink = t.quiet;
-                text(ui.painter(), at, Align::Min, "연 파일", regular(BODY), ink);
-            } else if !self.library.open {
-                continue;
-            }
-            let set = &self.state.sets[i];
-            let (rect, r) = row(ui, &set.title, 0.0);
-            let on = self.state.set == i;
-            if on || r.hovered() {
-                ui.painter().rect_filled(rect, 6.0, t.hover);
-            }
-            let end = rect.right_center() - vec2(12.0, 0.0);
-            let count = set.items.len().to_string();
-            text(ui.painter(), end, Align::Max, count, regular(BODY), t.quiet);
-            let at = rect.left_center() + vec2(30.0, 0.0);
-            let font = if on { strong(BODY) } else { regular(BODY) };
-            let width = rect.width() - 74.0;
-            text_within(
-                ui.painter(),
-                at,
-                Align::Min,
-                width,
-                &set.title,
-                font,
-                t.text,
-            );
-            widgets::focus_ring(ui, &r, rect.shrink(1.0), 6.0);
-            widgets::describe(&r, Role::ListBoxOption, &set.title, Some(on));
-            if r.clicked() {
-                self.state.choose_set(i);
-            }
+    /// A line of the tree. `true` if it was chosen.
+    fn set_row(&mut self, ui: &mut Ui, i: usize) -> bool {
+        let t = theme::of(ui.ctx());
+        let set = &self.state.sets[i];
+        let holds = self.state.holds_sets(i);
+        let on = self.state.set == i;
+        let size = vec2(ui.available_width(), CONTROL);
+        let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+        let row = row.shrink2(vec2(8.0, 0.0));
+        let sense = if holds {
+            Sense::hover()
+        } else {
+            Sense::click()
+        };
+        let r = ui.interact(row, ui.scope_id().with(("set", set.id)), sense);
+        if on || (r.hovered() && !holds) {
+            ui.painter().rect_filled(row, 6.0, t.hover);
         }
+        let mut end = row.right() - 12.0;
+        if !holds {
+            let at = pos2(end, row.center().y);
+            let count = set.entries.len().to_string();
+            let count = text(ui.painter(), at, Align::Max, count, regular(BODY), t.quiet);
+            end = count.left() - 8.0;
+        }
+        // Deep in a tree the names need the room more than the steps do.
+        let at = row.left_center() + vec2(8.0 + 16.0 * set.depth.min(4) as f32, 0.0);
+        let (font, ink) = match (on, holds) {
+            (true, _) => (strong(BODY), t.text),
+            (false, true) => (regular(BODY), t.quiet),
+            (false, false) => (regular(BODY), t.text),
+        };
+        widgets::name(ui, at, Align::Min, end - at.x, 1, &set.name, font, ink);
+        self.seen.insert(format!("set {i}"), row);
+        if holds {
+            return false;
+        }
+        widgets::focus_ring(ui, &r, row.shrink(1.0), 6.0);
+        widgets::describe(&r, Role::ListBoxOption, &set.name, Some(on));
+        r.clicked()
     }
 
     fn specimens(&mut self, ui: &mut Ui, all: Rect) {
@@ -152,8 +210,8 @@ impl App {
         let views = ["도판", "표"];
         let mut table = usize::from(self.library.table);
         let width = widgets::segmented_width(ui, &views);
-        let choice =
-            widgets::segmented(ui, pos2(inner.right() - width, y), None, &views, &mut table);
+        let at = pos2(inner.right() - width, y);
+        let choice = widgets::segmented(ui, at, None, &views, &mut table);
         self.library.table = table == 1;
         if table == 0 {
             self.library.editing = None;
@@ -161,116 +219,325 @@ impl App {
         let set = self.state.set();
         let width = choice.left() - inner.left() - 24.0;
         let at = pos2(inner.left(), y);
-        let title = &set.title;
-        text_within(
-            ui.painter(),
-            at,
-            Align::Min,
-            width,
-            title,
-            strong(TITLE),
-            t.text,
-        );
-        let unfinished = set.items.iter().filter(|i| !i.work.complete()).count();
-        let mut count = format!("표본 {}개", set.items.len());
-        if unfinished > 0 {
-            count += &format!(", 덜 찍은 표본 {unfinished}개");
-        }
-        let mut words = vec![count.as_str()];
-        let explained = format!("{count}. 사진 아래 숫자는 중심 크기(px)");
-        if !set.solid && table == 0 {
-            words.insert(0, &explained);
-        }
-        y += 26.0;
-        let at = pos2(inner.left(), y);
+        let font = strong(TITLE);
+        let title = widgets::name(ui, at, Align::Min, width, 2, &set.name, font, t.text);
+        y = title.bottom().max(y + 16.0) + 10.0;
+        let counted = self.counted();
+        let words: Vec<&str> = counted.iter().map(String::as_str).collect();
         let words = widgets::fitting(ui.painter(), inner.width(), &regular(BODY), &words);
+        let at = pos2(inner.left(), y);
         text(ui.painter(), at, Align::Min, words, regular(BODY), t.quiet);
 
         let mut top = y + 10.0 + 8.0;
-        if self.state.has_groups() {
+        let count = self.state.set().entries.len();
+        if count == 0 {
+            let words = "표본이 없습니다.";
+            let at = pos2(inner.left(), top + 32.0);
+            text(ui.painter(), at, Align::Min, words, regular(BODY), t.quiet);
+            return;
+        }
+        if count > 1 {
             y += 10.0 + 12.0 + 16.0;
-            let choices = [
-                (By::Genus, "속"),
-                (By::Locality, "산지"),
-                (By::Nothing, "없음"),
-            ];
-            let labels = choices.map(|c| c.1);
-            let width = widgets::segmented_width(ui, &labels);
-            let mut by = choices
-                .iter()
-                .position(|c| c.0 == self.library.by)
-                .unwrap_or(0);
-            let choice =
-                widgets::segmented(ui, pos2(inner.right() - width, y), None, &labels, &mut by);
-            self.library.by = choices[by].0;
-            let at = pos2(choice.left() - 10.0, y);
-            let label = text(ui.painter(), at, Align::Max, "묶기", regular(BODY), t.quiet);
-            let field = Rect::from_min_size(
-                pos2(inner.left(), y - 16.0),
-                vec2((label.left() - 24.0 - inner.left()).min(280.0), CONTROL),
-            );
-            widgets::search(ui, field, &mut self.library.query, "이름, 속, 산지, 메모");
-            self.seen.insert("search".to_owned(), field);
+            self.search_row(ui, inner, y);
             top = y + 16.0 + 8.0;
         }
-        let list = self.listed();
         let body = Rect::from_min_max(pos2(all.left(), top), all.max);
-        if list.iter().all(|g| g.1.is_empty()) {
+        let layout = self.layout(ui, body);
+        if layout.blocks.is_empty() {
             let words = "찾는 말에 맞는 표본이 없습니다.";
             let at = pos2(inner.left(), top + 32.0);
             text(ui.painter(), at, Align::Min, words, regular(BODY), t.quiet);
         } else if self.library.table {
-            self.table(ui, body, &list);
+            self.table(ui, body, &layout);
         } else {
-            self.sheet(ui, body, &list);
+            self.walk(ui, &layout);
+            self.scrolled(ui, body, &layout, |app, ui, row, rect| {
+                for (k, &i) in row.iter().enumerate() {
+                    let left = rect.left() + MARGIN + k as f32 * (layout.photo.x + GAP);
+                    let size = vec2(layout.photo.x, rect.height());
+                    let cell = Rect::from_min_size(pos2(left, rect.top()), size);
+                    app.cell(ui, cell, layout.photo, i);
+                }
+            });
         }
+    }
+
+    /// How many specimens there are, and what the numbers on the sheet are, in several wordings.
+    fn counted(&self) -> Vec<String> {
+        let set = self.state.set();
+        let mut count = format!("표본 {}개", set.entries.len());
+        let mut all = count.clone();
+        let unfinished = |e: &&Entry| !e.complete();
+        let untraced = |e: &&Entry| e.complete() && self.state.untraced(e);
+        for (what, number) in [
+            (
+                "덜 찍은 표본",
+                set.entries.iter().filter(unfinished).count(),
+            ),
+            (
+                "곡선을 찍지 않은 표본",
+                set.entries.iter().filter(untraced).count(),
+            ),
+        ] {
+            if number > 0 {
+                count = all.clone();
+                all += &format!(", {what} {number}개");
+            }
+        }
+        let any = |f: fn(&Entry) -> bool| set.entries.iter().any(f);
+        if self.library.table || !any(|e| e.size().is_some()) {
+            return vec![all, count];
+        }
+        let what = if any(|e| e.picture.is_some()) {
+            "사진"
+        } else if any(|e| e.model.is_some()) {
+            "모델"
+        } else {
+            "그림"
+        };
+        let unit = set.unit.label();
+        vec![
+            format!("{all}. {what} 아래 숫자는 중심 크기({unit})"),
+            all,
+            count,
+        ]
+    }
+
+    /// The field to search with, and what the specimens are grouped by.
+    fn search_row(&mut self, ui: &mut Ui, inner: Rect, y: f32) {
+        let t = theme::of(ui.ctx());
+        let set = self.state.set();
+        let groupings = set.groupings();
+        let mut end = inner.right() + 24.0;
+        if !groupings.is_empty() {
+            let choices: Vec<Option<usize>> =
+                groupings.iter().copied().map(Some).chain([None]).collect();
+            let name = |c: &Option<usize>| c.map_or("없음", |v| set.variables[v].name.as_str());
+            let labels: Vec<&str> = choices.iter().map(name).collect();
+            let now = choices.iter().position(|c| *c == self.library.by);
+            let mut by = now.unwrap_or(0);
+            let at = pos2(inner.right(), y);
+            let choice = widgets::choice(ui, at, inner.width() - 210.0, &labels, &mut by);
+            self.library.by = choices[by];
+            self.seen.insert("grouping".to_owned(), choice);
+            let at = pos2(choice.left() - 10.0, y);
+            let label = text(ui.painter(), at, Align::Max, "묶기", regular(BODY), t.quiet);
+            end = label.left();
+        }
+        let field = Rect::from_min_size(
+            pos2(inner.left(), y - 16.0),
+            vec2((end - 24.0 - inner.left()).min(280.0), CONTROL),
+        );
+        let mut all = vec!["이름"];
+        all.extend(set.variables.iter().map(|v| v.name.as_str()));
+        all.push("메모");
+        let all = all.join(", ");
+        let hints = [all.as_str(), "이름, 변수, 메모", "찾기"];
+        widgets::search(ui, field, &mut self.library.query, &hints);
+        self.seen.insert("search".to_owned(), field);
     }
 
     /// The specimens that match the search, by group.
-    fn listed(&self) -> Vec<(usize, Vec<usize>)> {
-        let by = self.grouping();
-        // A file that was opened has neither a search field nor groups.
-        let searched = self.state.has_groups();
+    fn listed(&self) -> Vec<Group> {
         let query = letters(self.library.query.trim());
-        let state = &self.state;
-        let found = |i: usize, item: &Item| {
-            if !searched || query.is_empty() || self.library.editing == Some(i) {
+        let set = self.state.set();
+        let found = |i: &usize| {
+            if query.is_empty() || self.library.editing == Some(*i) {
                 return true;
             }
-            let words = [
-                item.name.as_str(),
-                &item.note,
-                modan3_demo::GROUPS[item.genus],
-                state.localities[item.locality],
-            ];
-            words.iter().any(|w| letters(w).contains(&query))
+            let entry = &set.entries[*i];
+            let values = entry.values.iter().zip(&set.variables);
+            let values = values.filter_map(|(v, of)| Some(of.values[(*v)?].as_str()));
+            let mut words = values.chain([entry.name.as_str(), &entry.note]);
+            words.any(|w| letters(w).contains(&query))
         };
-        let items = || state.set().items.iter().enumerate();
-        (0..state.group_names(by).len())
-            .map(|g| {
-                let members = items()
-                    .filter(|(i, item)| State::group_of(item, by) == g && found(*i, item))
-                    .map(|(i, _)| i);
-                (g, members.collect())
-            })
-            .collect()
+        let mut groups = set.by_value(self.library.by);
+        for group in &mut groups {
+            group.members.retain(found);
+        }
+        groups.retain(|g| !g.members.is_empty());
+        groups
     }
 
-    fn grouping(&self) -> By {
-        if self.state.has_groups() {
-            self.library.by
-        } else {
-            By::Nothing
+    /// Found again only after a change.
+    fn layout(&mut self, ui: &Ui, body: Rect) -> Rc<Layout> {
+        let key = Asked {
+            table: self.library.table,
+            by: self.library.by,
+            query: self.library.query.clone(),
+            editing: self.library.editing,
+            width: [body.width(), ui.pixels_per_point()].map(f32::to_bits),
+            changes: [self.state.words, self.state.edits()],
+        };
+        if let Some((known, layout)) = &self.library.layout
+            && *known == key
+        {
+            return layout.clone();
         }
+        let layout = Rc::new(self.laid_out(ui.painter(), body));
+        self.library.layout = Some((key, layout.clone()));
+        layout
+    }
+
+    fn laid_out(&self, p: &Painter, body: Rect) -> Layout {
+        let table = self.library.table;
+        let set = self.state.set();
+        let width = body.width() - 2.0 * MARGIN;
+        let wanted = (width / 6.5).clamp(118.0, 190.0);
+        let across = ((width + GAP) / (wanted + GAP)).floor().max(1.0) as usize;
+        let cell = ((width + GAP) / across as f32 - GAP).floor();
+        let photo = vec2(cell, (cell * crate::pictures::THUMB_TALL as f32).round());
+        let across = if table { 1 } else { across };
+
+        // Under the names: a size, or how many landmarks there are, or a value.
+        let told = |e: &Entry| e.size().is_some() || !e.complete();
+        let more = set.entries.iter().any(told) || self.beside().is_some();
+        let height = |members: &[usize]| {
+            if table {
+                return ROW;
+            }
+            let rows =
+                |i: &usize| widgets::name_rows(p, cell, 2, &set.entries[*i].name, &strong(BODY));
+            let rows = members.iter().map(rows).max().unwrap_or(1);
+            photo.y + 8.0 + 20.0 * rows as f32 + if more { 18.0 } else { 0.0 }
+        };
+        let gap = if table { 0.0 } else { 20.0 };
+        let groups = self.listed();
+        let mut blocks = Vec::new();
+        let mut y = 12.0;
+        for (g, group) in groups.iter().enumerate() {
+            if self.library.by.is_some() {
+                blocks.push((y, 24.0, Block::Heading(g)));
+                y += 24.0 + 8.0;
+            }
+            for part in group.members.chunks(across) {
+                let height = height(part);
+                blocks.push((y, height, Block::Cells(part.to_vec())));
+                y += height + gap;
+            }
+            y += 32.0 - gap;
+        }
+        Layout {
+            groups,
+            blocks,
+            height: y - 24.0,
+            photo,
+            columns: if table {
+                self.columns(p, body)
+            } else {
+                Columns::default()
+            },
+        }
+    }
+
+    /// As wide as their contents ask for. Variables that do not fit are left out, from the last.
+    fn columns(&self, p: &Painter, body: Rect) -> Columns {
+        let set = self.state.set();
+        let left = body.left() + MARGIN;
+        let right = body.right() - MARGIN;
+        let name = left + 44.0;
+        let widest = |words: &mut dyn Iterator<Item = &str>,
+                      font: fn(f32) -> eframe::egui::FontId| {
+            words
+                .map(|w| widgets::width(p, w, font(BODY)))
+                .fold(0.0, f32::max)
+        };
+        let names = widest(&mut set.entries.iter().map(|e| e.name.as_str()), strong);
+        let sizes: Vec<String> = set
+            .entries
+            .iter()
+            .filter_map(|e| size_text(set, e))
+            .collect();
+        let sizes = widest(&mut sizes.iter().map(String::as_str), regular);
+        let title = widgets::width(p, &size_title(set), regular(SMALL));
+        let unfinished = set.entries.iter().map(|e| missing_width(p, e));
+        let sizes = unfinished.fold(sizes.max(title), f32::max);
+
+        let least = (names + 24.0).clamp(92.0, 200.0);
+        // What is left for the variables and for names beyond the least; notes need some room.
+        let mut spare = right - name - least - (sizes + 16.0) - (24.0 + 128.0);
+        let mut values = Vec::new();
+        let others = (0..set.variables.len()).filter(|v| Some(*v) != self.library.by);
+        for v in others {
+            let variable = &set.variables[v];
+            let font = if variable.taxon { italic } else { regular };
+            let own = widest(&mut variable.values.iter().map(String::as_str), font);
+            let title = widgets::width(p, &variable.name, regular(SMALL));
+            let sign = if self.sorting() == Some(v) { 16.0 } else { 0.0 };
+            let width = (own + sign).max(title).clamp(48.0, 180.0) + 20.0;
+            if width > spare {
+                break;
+            }
+            spare -= width;
+            values.push((v, width));
+        }
+        let wider = (names + 24.0 - least).min(spare).max(0.0);
+        spare -= wider;
+        // The rest makes the columns airy, but most of it belongs to the notes.
+        let airy = (0.4 * spare / (values.len() + 2) as f32).clamp(0.0, 40.0);
+        let mut x = name + least + wider + airy;
+        let values = values
+            .into_iter()
+            .map(|(v, width)| {
+                let left = x;
+                x += width + airy;
+                let number = |w: &String| w.trim().parse::<f64>().is_ok();
+                let numbers = set.variables[v].values.iter().all(number);
+                Column {
+                    variable: v,
+                    left,
+                    width: width - 20.0,
+                    align: if numbers { Align::Max } else { Align::Min },
+                }
+            })
+            .collect();
+        let size = x + sizes;
+        Columns {
+            left,
+            name,
+            values,
+            size,
+            remark: size + 24.0 + airy,
+            right,
+        }
+    }
+
+    /// The variable whose marks are on this screen: the one that sorts the specimens, or else the
+    /// first that could.
+    pub fn sorting(&self) -> Option<usize> {
+        self.library.by.or_else(|| self.state.set().grouping())
+    }
+
+    /// The group of a specimen, if it has one.
+    pub fn sign_of(&self, item: usize, variable: Option<usize>) -> Option<Sign<'_>> {
+        let set = self.state.set();
+        let variable = variable?;
+        let value = (*set.entries.get(item)?.values.get(variable)?)?;
+        let variable = &set.variables[variable];
+        Some(Sign {
+            sign: (value < modan3_study::GROUPS).then_some(value),
+            name: &variable.values[value],
+            taxon: variable.taxon,
+        })
+    }
+
+    /// The variable that stands under the names on the sheet.
+    fn beside(&self) -> Option<usize> {
+        let variables = self.state.set().variables.len();
+        (0..variables).find(|v| Some(*v) != self.library.by)
     }
 
     /// Arrow keys go through the specimens, Enter opens the one that is chosen.
-    fn walk(&mut self, ui: &Ui, list: &[(usize, Vec<usize>)], across: usize) {
+    fn walk(&mut self, ui: &Ui, layout: &Layout) {
         if self.typing || ui.memory(|m| m.focused().is_some()) {
             return;
         }
-        let rows: Vec<&[usize]> = list.iter().flat_map(|g| g.1.chunks(across)).collect();
-        let selected = self.state.set().selected;
+        let rows = layout.blocks.iter().filter_map(|b| match &b.2 {
+            Block::Cells(cells) => Some(cells.as_slice()),
+            Block::Heading(_) => None,
+        });
+        let rows: Vec<&[usize]> = rows.collect();
+        let selected = self.state.selected();
         let place = |r: &&[usize]| r.iter().position(|i| *i == selected);
         let Some((row, at)) = (rows.iter().enumerate()).find_map(|(k, r)| Some((k, place(r)?)))
         else {
@@ -302,86 +569,50 @@ impl App {
         self.library.column = kept.map(|c| (c, to));
     }
 
-    fn sheet(&mut self, ui: &mut Ui, body: Rect, list: &[(usize, Vec<usize>)]) {
-        const GAP: f32 = 12.0;
-        let width = body.width() - 2.0 * MARGIN;
-        let wanted = (width / 6.5).clamp(118.0, 190.0);
-        let across = ((width + GAP) / (wanted + GAP)).floor().max(1.0) as usize;
-        let cell = ((width + GAP) / across as f32 - GAP).floor();
-        let photo = vec2(cell, (cell * 1.12).round());
-        let height = photo.y + 8.0 + 20.0 + 18.0;
-        self.walk(ui, list, across);
-        self.scrolled(
-            ui,
-            body,
-            list,
-            across,
-            height,
-            20.0,
-            |app, ui, row, rect| {
-                for (k, &i) in row.iter().enumerate() {
-                    let min = pos2(rect.left() + MARGIN + k as f32 * (cell + GAP), rect.top());
-                    app.cell(ui, Rect::from_min_size(min, vec2(cell, height)), photo, i);
-                }
-            },
-        );
-    }
-
     /// Groups of rows below each other. Only what is visible is drawn.
-    #[allow(clippy::too_many_arguments)]
     fn scrolled(
         &mut self,
         ui: &mut Ui,
         body: Rect,
-        list: &[(usize, Vec<usize>)],
-        across: usize,
-        height: f32,
-        gap: f32,
+        layout: &Layout,
         mut row: impl FnMut(&mut Self, &mut Ui, &[usize], Rect),
     ) {
-        let by = self.grouping();
-        let mut blocks = Vec::new();
-        let mut y = if self.library.table { 8.0 } else { 12.0 };
-        for (group, members) in list.iter().filter(|g| !g.1.is_empty()) {
-            if by != By::Nothing {
-                blocks.push((y, 24.0, Block::Heading(*group, members.len())));
-                y += 24.0 + 8.0;
-            }
-            for part in members.chunks(across) {
-                blocks.push((y, height, Block::Cells(part.to_vec())));
-                y += height + gap;
-            }
-            y += 32.0 - gap;
-        }
-        let selected = self.state.set().selected;
         let now = |app: &Self| {
-            let selected = app.state.set().selected;
-            Some((app.state.set, app.library.table, by, selected))
+            let look = &app.library;
+            Some((look.table, look.by, app.state.selected()))
         };
         let reveal = self.library.shown != now(self);
-        let mut child = ui.new_child(eframe::egui::UiBuilder::new().max_rect(body));
+        let selected = self.state.selected();
+        let mut child = ui.new_child(UiBuilder::new().max_rect(body));
         ScrollArea::vertical()
-            .id_salt((self.state.set, self.library.table))
+            .id_salt((self.state.set().id, self.library.table))
             .auto_shrink(false)
             .show_viewport(&mut child, |ui, viewport| {
-                ui.set_height(y - 24.0);
+                ui.set_height(layout.height);
                 let start = ui.min_rect().top();
-                for (y, height, block) in &blocks {
-                    let rect = Rect::from_min_size(
-                        pos2(body.left(), start + y),
-                        vec2(body.width(), *height),
-                    );
-                    if let Block::Cells(cells) = block
-                        && reveal
-                        && cells.contains(&selected)
-                    {
-                        ui.scroll_to_rect(rect.expand2(vec2(0.0, 28.0)), None);
+                let place = |y: f32, height: f32| {
+                    let min = pos2(body.left(), start + y);
+                    Rect::from_min_size(min, vec2(body.width(), height))
+                };
+                if reveal {
+                    let own = layout
+                        .blocks
+                        .iter()
+                        .find(|b| matches!(&b.2, Block::Cells(cells) if cells.contains(&selected)));
+                    if let Some((y, height, _)) = own {
+                        let rect = place(*y, *height).expand2(vec2(0.0, 28.0));
+                        ui.scroll_to_rect(rect, None);
                     }
-                    if *y > viewport.bottom() || y + height < viewport.top() - 8.0 {
-                        continue;
+                }
+                let above = |b: &(f32, f32, Block)| b.0 + b.1 < viewport.top() - 8.0;
+                let first = layout.blocks.partition_point(above);
+                for (y, height, block) in &layout.blocks[first..] {
+                    if *y > viewport.bottom() {
+                        break;
                     }
+                    let rect = place(*y, *height);
                     match block {
-                        Block::Heading(group, count) => self.heading(ui, rect, by, *group, *count),
+                        Block::Heading(group) => self.heading(ui, rect, &layout.groups[*group]),
                         Block::Cells(cells) => row(self, ui, cells, rect),
                     }
                 }
@@ -389,21 +620,25 @@ impl App {
         self.library.shown = now(self);
     }
 
-    fn heading(&self, ui: &Ui, rect: Rect, by: By, group: usize, count: usize) {
+    fn heading(&self, ui: &Ui, rect: Rect, group: &Group) {
         let t = theme::of(ui.ctx());
         let p = ui.painter();
-        let mut at = rect.left_center() + vec2(MARGIN, 0.0);
-        let name = self.state.group_names(by)[group];
-        let font = if by == By::Genus {
-            draw::marker(p, group, at + vec2(6.0, 0.0), 6.0, t, t.sheet);
-            at.x += 20.0;
+        let at = rect.left_center() + vec2(MARGIN, 0.0);
+        draw::marker(p, group.sign, at + vec2(6.0, 0.0), 6.0, t, t.sheet);
+        let at = at + vec2(20.0, 0.0);
+        let taxon = (self.library.by).is_some_and(|v| self.state.set().variables[v].taxon);
+        // "값 없음" is not the name of a taxon.
+        let taxon = taxon && group.name != "값 없음";
+        let font = if taxon {
             strong_italic(HEAD)
         } else {
             strong(HEAD)
         };
-        let r = text(p, at, Align::Min, name, font, t.text);
+        let count = group.members.len().to_string();
+        let width = rect.right() - MARGIN - 48.0 - at.x;
+        let r = widgets::name(ui, at, Align::Min, width, 1, &group.name, font, t.text);
         let at = pos2(r.right() + 8.0, at.y);
-        text(p, at, Align::Min, count.to_string(), regular(BODY), t.quiet);
+        text(p, at, Align::Min, count, regular(BODY), t.quiet);
     }
 
     fn cell(&mut self, ui: &mut Ui, rect: Rect, photo: Vec2, i: usize) {
@@ -416,9 +651,9 @@ impl App {
             self.state.screen = Screen::Landmarks;
         }
         let picture = Rect::from_min_size(rect.min, photo);
-        self.miniature(ui, picture, i, 4.0);
+        self.miniature(ui, picture, ("sheet", i), 4.0);
         self.seen.insert(format!("cell {i}"), picture);
-        let selected = self.state.set().selected == i;
+        let selected = self.state.selected() == i;
         let p = ui.painter();
         if selected {
             let frame = picture.expand(2.0);
@@ -426,145 +661,150 @@ impl App {
         } else if r.hovered() || r.has_focus() {
             p.rect_stroke(picture, 4.0, Stroke::new(1.0, t.quiet), StrokeKind::Outside);
         }
-        let by = self.grouping();
-        let item = &self.state.set().items[i];
-        widgets::describe(&r, Role::ListBoxOption, &item.name, Some(selected));
-        let y = picture.bottom() + 8.0 + 10.0;
-        let missing = missing(p, pos2(rect.right(), y), item, t);
-        let width = missing - rect.left() - 4.0;
-        let at = pos2(rect.left(), y);
-        text_within(p, at, Align::Min, width, &item.name, strong(BODY), t.text);
-        if !self.state.has_groups() {
-            return;
-        }
-        let y = y + 19.0;
-        let size = item
-            .work
-            .centroid_size()
-            .filter(|_| item.pictured || !self.state.set().solid);
-        let end = size.map_or(rect.right(), |size| {
-            let at = pos2(rect.right(), y);
-            text(
-                p,
-                at,
-                Align::Max,
-                thousands(size, 0),
-                regular(BODY),
-                t.quiet,
-            )
-            .left()
-        });
-        let mut at = pos2(rect.left(), y);
-        if by == By::Genus {
-            let name = self.state.localities[item.locality];
-            text_within(
-                p,
-                at,
-                Align::Min,
-                end - at.x - 4.0,
-                name,
-                regular(BODY),
-                t.quiet,
-            );
-        } else {
-            draw::marker(p, item.genus, at + vec2(5.0, 0.0), 4.5, t, t.sheet);
-            at.x += 15.0;
-            let name = modan3_demo::GROUPS[item.genus];
-            text_within(
-                p,
-                at,
-                Align::Min,
-                end - at.x - 4.0,
-                name,
-                italic(BODY),
-                t.quiet,
-            );
-        }
-    }
-
-    /// A specimen as small as a stamp: its photograph, its model, or its landmarks.
-    pub fn miniature(&mut self, ui: &Ui, rect: Rect, i: usize, radius: f32) {
         let set = self.state.set();
-        let item = &set.items[i];
-        let pixels = rect.width() * ui.pixels_per_point();
-        if set.solid {
-            let want = if set.named {
-                Want::Solid(i)
+        let entry = &set.entries[i];
+        widgets::describe(&r, Role::ListBoxOption, &entry.name, Some(selected));
+        let y = picture.bottom() + 8.0 + 10.0;
+        let at = pos2(rect.left(), y);
+        let font = strong(BODY);
+        let width = rect.width();
+        let name = widgets::name(ui, at, Align::Min, width, 2, &entry.name, font, t.text);
+        self.seen.insert(format!("name of {i}"), name);
+        let first = y;
+        let y = name.bottom().max(y + 10.0) + 9.0;
+        let mut end = rect.right();
+        if let Some(size) = entry.size() {
+            let words = thousands(size, set.decimals);
+            end = text(p, pos2(end, y), Align::Max, words, regular(BODY), t.quiet).left();
+        } else if !entry.complete() {
+            // Beside a short name, or else where the size would be.
+            let wide = missing_width(p, entry);
+            let short = name.height() < 30.0 && name.right() + wide <= end;
+            missing(p, pos2(end, if short { first } else { y }), entry, t);
+            end -= if short { 0.0 } else { wide };
+        }
+        let beside = self.beside();
+        if let Some(value) = self.sign_of(i, beside) {
+            let mut at = pos2(rect.left(), y);
+            if beside == self.sorting() {
+                draw::marker(p, value.sign, at + vec2(5.0, 0.0), 4.5, t, t.sheet);
+                at.x += 15.0;
+            }
+            let font = if value.taxon {
+                italic(BODY)
             } else {
-                Want::Opened
+                regular(BODY)
             };
-            // As small as this its landmarks would only hide it.
-            let camera = Camera::default();
-            if !self.model(ui, rect, ("stamp", i), want, camera, &[], 1.0, radius) {
-                draw::mount(ui.painter(), rect, radius);
-            }
-        } else if item.pictured {
-            match self.pictures.picture(Want::Thumb(i), pixels) {
-                Some(picture) => {
-                    // The picture is a little higher than the cell.
-                    let p = ui.painter();
-                    let share = rect.height() / (rect.width() * 11.0 / 9.0);
-                    draw::image_part(p, rect, radius, picture, share);
-                }
-                None => draw::mount(ui.painter(), rect, radius),
-            }
-        } else {
-            draw::mount(ui.painter(), rect, radius);
-            let shape = self.state.configuration(i);
-            draw::drawing(ui.painter(), &self.state.study, &shape, rect);
+            let width = end - at.x - 4.0;
+            widgets::name(ui, at, Align::Min, width, 1, value.name, font, t.quiet);
         }
     }
 
-    /// Draws a model with its landmarks. `false` while it is still being made.
+    /// Why something of a specimen cannot be shown.
+    pub fn problem(&self, i: usize) -> Option<String> {
+        let set = self.state.set();
+        let known = set.entries[i].problem.clone();
+        known.or_else(|| self.pictures.problem(set, i))
+    }
+
+    /// A specimen as small as a stamp: its photograph, its model, or its landmarks. Every place
+    /// where it is shown has a name.
+    pub fn miniature(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        (place, i): (&'static str, usize),
+        radius: f32,
+    ) {
+        let set = self.state.set();
+        let entry = &set.entries[i];
+        let pixels = rect.width() * ui.pixels_per_point();
+        let mut shown = None;
+        let mut failed = entry.picture.is_none() && entry.model.is_none();
+        if entry.picture.is_some() {
+            match self.pictures.thumb(set, i, pixels) {
+                Loaded::Ready(picture) => shown = Some(picture.texture),
+                Loaded::Waiting => {}
+                Loaded::Nothing => failed = true,
+            }
+        } else if entry.model.is_some() {
+            // As small as this its landmarks would only hide it.
+            let look = Turned {
+                model: want(set.id, i),
+                camera: Camera::default(),
+                size: rect.size(),
+                pixels_per_point: ui.pixels_per_point(),
+                landmarks: Vec::new(),
+                dot: 1.0,
+            };
+            let place = (place, set.id, i);
+            let known = self.models.as_mut().and_then(|m| m.stamp(place, &look));
+            shown = known.map(|k| k.0);
+            if known.is_none_or(|k| !k.1) {
+                match self.pictures.solid(set, i) {
+                    Loaded::Ready(solid) => {
+                        shown = (self.models.as_mut()).map(|m| m.draw(place, look, &solid));
+                    }
+                    Loaded::Waiting => {}
+                    Loaded::Nothing => failed = true,
+                }
+            }
+        }
+        let p = ui.painter();
+        // Also behind a picture: it may not be as high as the rest.
+        draw::mount(p, rect, radius);
+        if let Some(texture) = shown {
+            let tall = if entry.picture.is_some() {
+                crate::pictures::THUMB_TALL as f32
+            } else {
+                rect.height() / rect.width()
+            };
+            draw::image_part(p, rect, radius, texture, tall);
+        } else if failed {
+            self.sketches.draw(p, &self.state, i, rect);
+        }
+    }
+
+    /// Draws the model of a specimen with landmarks. `false` while it is still being made, or if
+    /// it cannot be.
     #[allow(clippy::too_many_arguments)]
     pub fn model(
         &mut self,
         ui: &Ui,
         rect: Rect,
-        view: (&'static str, usize),
-        want: Want,
+        place: Place,
+        item: usize,
         camera: Camera,
-        marks: &[crate::state::Mark],
+        marks: &[Mark],
         dot: f32,
-        radius: f32,
     ) -> bool {
-        let Some(solid) = self.pictures.solid(want) else {
+        let set = self.state.set();
+        let Some(solid) = self.pictures.solid(set, item).ready() else {
             return false;
         };
-        let placed = marks.iter().filter_map(|m| m.at);
-        let marks: Vec<(Vec3, _)> = placed
-            .map(|at| (solid.to_unit(at), LANDMARK_ON_MOUNT))
+        let placed = marks.iter().filter_map(|m| m.at());
+        let landmarks: Vec<(Vec3, _)> = placed
+            .map(|at| (solid.ball.to_unit(at), LANDMARK_ON_MOUNT))
             .collect();
         if let Some(models) = &mut self.models {
-            let id = models.draw(ui, rect.size(), view, (want, &solid), camera, marks, dot);
-            draw::image(ui.painter(), rect, radius, id);
+            let look = Turned {
+                model: want(set.id, item),
+                camera,
+                size: rect.size(),
+                pixels_per_point: ui.pixels_per_point(),
+                landmarks,
+                dot,
+            };
+            let id = models.draw(place, look, &solid);
+            draw::image(ui.painter(), rect, 0.0, id);
         }
         true
     }
 
-    fn table(&mut self, ui: &mut Ui, body: Rect, list: &[(usize, Vec<usize>)]) {
+    fn table(&mut self, ui: &mut Ui, body: Rect, layout: &Layout) {
         let t = theme::of(ui.ctx());
-        let grouped = self.state.has_groups();
-        // Left edges; the size stands at its right one. The titles of the groups already say the
-        // genus.
-        let left = body.left() + MARGIN;
-        let spare = ((body.width() - 540.0) / 400.0).clamp(0.0, 1.0);
-        let wide = |a: f32, b: f32| (a + spare * (b - a)).round();
-        let name = left + 44.0;
-        let next = name + wide(92.0, 128.0);
-        let genus = (grouped && self.library.by != By::Genus).then_some(next);
-        let locality = genus.map_or(next, |g| g + wide(104.0, 136.0));
-        let size = locality + wide(144.0, 200.0);
-        let remark = size + wide(24.0, 40.0);
-        let columns = Columns {
-            left,
-            name,
-            genus,
-            locality,
-            size,
-            remark: if grouped { remark } else { next },
-            right: body.right() - MARGIN,
-        };
+        let set = self.state.set();
+        let columns = &layout.columns;
         let (head, rows) = body.split_top_bottom_at_y(body.top() + 44.0);
         let y = head.bottom() - 16.0;
         let p = ui.painter();
@@ -572,34 +812,23 @@ impl App {
             text(p, pos2(x, y), align, words, regular(SMALL), t.quiet);
         };
         title(columns.name, Align::Min, "이름");
-        if let Some(genus) = columns.genus {
-            title(genus, Align::Min, "속");
+        for c in &columns.values {
+            let at = pos2(c.at(), y);
+            let name = &set.variables[c.variable].name;
+            widgets::name(ui, at, c.align, c.width, 1, name, regular(SMALL), t.quiet);
         }
-        if grouped {
-            title(columns.locality, Align::Min, "산지");
-            if !self.state.set().solid {
-                title(columns.size, Align::Max, "중심 크기 (px)");
-            }
-        }
+        title(columns.size, Align::Max, &size_title(set));
         title(columns.remark, Align::Min, "메모");
-        let across = left - 8.0..=columns.right + 8.0;
+        let across = columns.left - 8.0..=columns.right + 8.0;
         p.hline(across, head.bottom() - 0.5, Stroke::new(1.0, t.line));
 
-        self.walk(ui, list, 1);
+        self.walk(ui, layout);
         let before = self.library.editing.take();
-        self.scrolled(
-            ui,
-            rows.with_min_y(rows.top() + 4.0),
-            list,
-            1,
-            ROW,
-            0.0,
-            |app, ui, row, rect| {
-                for &i in row {
-                    app.table_row(ui, rect, &columns, i);
-                }
-            },
-        );
+        self.scrolled(ui, rows, layout, |app, ui, row, rect| {
+            for &i in row {
+                app.table_row(ui, rect, columns, i);
+            }
+        });
         if self.library.editing.is_none() && before.is_some() {
             // One more frame, now without the row that was only kept for typing.
             ui.ctx().request_repaint();
@@ -609,18 +838,14 @@ impl App {
     fn table_row(&mut self, ui: &mut Ui, rect: Rect, columns: &Columns, i: usize) {
         let t = theme::of(ui.ctx());
         let back = rect.shrink2(vec2(MARGIN - 8.0, 1.0));
-        let r = ui.interact(
-            back,
-            ui.scope_id().with(("row", self.state.set, i)),
-            Sense::click(),
-        );
+        let r = ui.interact(back, ui.scope_id().with(("row", i)), Sense::click());
         if r.clicked() {
             self.state.choose(i);
         }
         if r.double_clicked() {
             self.state.screen = Screen::Landmarks;
         }
-        let selected = self.state.set().selected == i;
+        let selected = self.state.selected() == i;
         if selected {
             ui.painter().rect_filled(back, 6.0, t.hand);
         } else if r.contains_pointer() {
@@ -630,7 +855,7 @@ impl App {
         self.seen.insert(format!("row {i}"), back);
         let y = rect.center().y;
         let stamp = Rect::from_center_size(pos2(columns.left + 14.0, y), vec2(28.0, 31.0));
-        self.miniature(ui, stamp, i, 3.0);
+        self.miniature(ui, stamp, ("table", i), 3.0);
 
         let (ink, soft) = if selected {
             (t.on_hand, t.on_hand)
@@ -638,45 +863,40 @@ impl App {
             (t.text, t.quiet)
         };
         let set = self.state.set();
-        let (item, solid, named) = (&set.items[i], set.solid, set.named);
-        widgets::describe(&r, Role::ListBoxOption, &item.name, Some(selected));
-        if named {
-            let p = ui.painter();
-            if let Some(genus) = columns.genus {
-                let at = pos2(genus, y);
-                let rim = if selected { t.on_hand } else { t.sheet };
-                draw::marker(p, item.genus, at + vec2(5.0, 0.0), 4.5, t, rim);
-                let name = modan3_demo::GROUPS[item.genus];
-                text(p, at + vec2(16.0, 0.0), Align::Min, name, italic(BODY), ink);
+        let entry = &set.entries[i];
+        widgets::describe(&r, Role::ListBoxOption, &entry.name, Some(selected));
+        let p = ui.painter();
+        for c in &columns.values {
+            let Some(value) = self.sign_of(i, Some(c.variable)) else {
+                continue;
+            };
+            let (mut at, mut width) = (pos2(c.at(), y), c.width);
+            let font = if value.taxon {
+                italic(BODY)
+            } else {
+                regular(BODY)
+            };
+            if self.sorting() == Some(c.variable) {
+                width -= 16.0;
+                at.x += 16.0 * (1.0 - c.align.to_factor());
             }
-            let name = self.state.localities[item.locality];
-            text(
-                p,
-                pos2(columns.locality, y),
-                Align::Min,
-                name,
-                regular(BODY),
-                ink,
-            );
-            let at = pos2(columns.size, y);
-            if !item.work.complete() {
-                // Where the size would be, if it could be known.
-                let alert = if selected { t.on_hand } else { t.alert };
-                missing_in(p, at, item, alert);
-            } else if let Some(size) = item.work.centroid_size().filter(|_| !solid) {
-                text(p, at, Align::Max, thousands(size, 1), regular(BODY), ink);
+            let r = widgets::name(ui, at, c.align, width, 1, value.name, font, ink);
+            if self.sorting() == Some(c.variable) {
+                let rim = if selected { t.on_hand } else { t.sheet };
+                draw::marker(p, value.sign, pos2(r.left() - 11.0, y), 4.5, t, rim);
             }
         }
+        let at = pos2(columns.size, y);
+        if !entry.complete() {
+            // Where the size would be, if it could be known.
+            missing_in(p, at, entry, if selected { t.on_hand } else { t.alert });
+        } else if let Some(words) = size_text(set, entry) {
+            text(p, at, Align::Max, words, regular(BODY), ink);
+        }
+        let next = columns.values.first().map(|c| c.left);
+        let next = next.unwrap_or(columns.size - missing_width(p, entry).max(56.0));
         for (key, from, to) in [
-            (
-                "name",
-                columns.name,
-                if named {
-                    columns.genus.unwrap_or(columns.locality)
-                } else {
-                    columns.remark
-                },
-            ),
+            ("name", columns.name, next),
             ("note", columns.remark, columns.right + 12.0),
         ] {
             let cell = Rect::from_x_y_ranges(from - 8.0..=to - 12.0, y - 14.0..=y + 14.0);
@@ -688,7 +908,7 @@ impl App {
     /// writes at once, so nothing is lost and no composed letter is broken off.
     fn typed(&mut self, ui: &mut Ui, cell: Rect, key: &str, i: usize, ink: Color32) {
         let t = theme::of(ui.ctx());
-        let id = Id::unique((key, self.state.set, i));
+        let id = Id::unique((key, self.state.set().id, i));
         let focused = ui.memory(|m| m.has_focus(id));
         let hovered = ui.rect_contains_pointer(cell);
         let p = ui.painter();
@@ -704,24 +924,37 @@ impl App {
             regular(BODY)
         };
         let set = self.state.set;
-        let inviting = key == "note" && (hovered || self.state.sets[set].selected == i);
+        let inviting = key == "note" && (hovered || self.state.selected() == i);
         let hint = if inviting { "메모 쓰기" } else { "" };
         // Readable on the row in hand too.
         ui.visuals_mut().weak_text_color = Some(ink.gamma_multiply(0.7));
+        let inner = cell.shrink2(vec2(8.0, 1.0));
+        let entry = &mut self.state.sets[set].entries[i];
         let words = if key == "name" {
-            &mut self.state.sets[set].items[i].name
+            &mut entry.name
         } else {
-            &mut self.state.sets[set].items[i].note
+            &mut entry.note
+        };
+        // Only who types sees the letters of the field itself: it would cut off the end.
+        let short = !focused && widgets::width(ui.painter(), words, font.clone()) > inner.width();
+        let shown = match (focused, short) {
+            (true, _) => t.text,
+            (false, true) => Color32::TRANSPARENT,
+            (false, false) => ink,
         };
         let edit = widgets::bare_edit(words, id)
             .hint_text(hint)
-            .font(font)
-            .text_color(if focused { t.text } else { ink });
-        let r = ui.put(
-            cell.shrink2(vec2(8.0, 1.0)).translate(vec2(0.0, -0.75)),
-            edit,
-        );
+            .font(font.clone())
+            .text_color(shown);
+        let r = ui.put(inner.translate(vec2(0.0, -0.75)), edit);
+        if short {
+            let at = inner.left_center();
+            widgets::name(ui, at, Align::Min, inner.width(), 1, words, font, ink);
+        }
         self.seen.insert(format!("{key} {i}"), cell);
+        if r.changed() {
+            self.state.words += 1;
+        }
         if r.has_focus() {
             self.library.editing = Some(i);
         }
@@ -732,147 +965,238 @@ impl App {
 
     fn detail(&mut self, ui: &mut Ui, all: Rect) {
         side_panel(ui, all, false);
+        if self.state.set().entries.is_empty() {
+            return;
+        }
         let t = theme::of(ui.ctx());
         let all = all.with_min_x(all.left() + 1.0);
-        let selected = self.state.set().selected;
-        let solid = self.state.set().solid;
-        // Without a photograph the bent grid is the portrait and need not come again below.
-        let drawn = solid || !self.state.item().pictured;
-        let share = if drawn { 0.62 } else { 0.47 };
+        let selected = self.state.selected();
+        let solid = self.state.set().solid();
+        let compared = !solid && self.state.set().study.is_ok();
+        let share = if compared { 0.47 } else { 0.62 };
         let height = (all.width() * 1.14).min(share * all.height()).round();
         let (picture, below) = all.split_top_bottom_at_y(all.top() + height);
         self.portrait(ui, picture, selected);
 
         let inner = below.shrink2(vec2(PAD, 0.0));
-        let mut y = below.top() + 16.0 + 16.0;
-        let named = self.state.has_groups();
-        let item = self.state.item();
-        self.title_of(ui, item, pos2(inner.left(), y), inner.width(), named);
-        y += 16.0 + 8.0 + 10.0;
-        y = self.facts(ui, inner.with_min_y(y)) + 6.0;
+        let at = pos2(inner.left(), below.top() + 16.0 + 16.0);
+        let sorting = self.sorting();
+        let (y, told) = self.title_of(ui, selected, sorting, at, inner.width(), false);
+        // Room for the button below.
+        let room = inner.with_min_y(y + 8.0).with_max_y(all.bottom() - 72.0);
+        let y = self.facts(ui, room, if told { sorting } else { None }) + 16.0;
         let rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), 36.0));
         if widgets::button(ui, rect, "랜드마크 편집", Kind::Primary).clicked() {
             self.state.screen = Screen::Landmarks;
         }
         self.seen.insert("edit".to_owned(), rect);
-        y += 36.0 + 20.0;
-        if solid || all.bottom() - y < 60.0 {
+        let y = y + 36.0 + 20.0;
+        if !compared || all.bottom() - y < 60.0 {
             return;
         }
-
         let p = ui.painter();
         p.hline(all.x_range(), y - 0.5, Stroke::new(1.0, t.line));
-        let work = &self.state.item().work;
+        self.bent(ui, all.with_min_y(y));
+    }
+
+    /// How the chosen specimen differs from the mean, or why nobody can say.
+    fn bent(&mut self, ui: &Ui, all: Rect) {
+        let t = theme::of(ui.ctx());
+        let p = ui.painter();
+        let inner = all.shrink2(vec2(PAD, 0.0));
+        let set = self.state.set();
+        let selected = self.state.selected();
+        let entry = self.state.item();
         let analysed = self.state.analysed(selected);
-        let words = if work.next_open().is_some() {
-            "랜드마크를 모두 찍으면 평균과 어떻게 다른지 격자로 보입니다."
-        } else if work.absent().next().is_some() {
-            "없는 점이 있는 표본은 분석에 들어가지 않습니다."
-        } else if analysed.is_none() || self.state.changed(selected) {
+        let words = if !entry.complete() {
+            "랜드마크를 모두 찍은 표본만 평균과 비교합니다."
+        } else if self.state.untraced(entry) {
+            "곡선을 찍지 않은 표본은 평균과 비교하지 않습니다."
+        } else if self.state.changed(selected) {
             "바뀐 랜드마크는 다음 분석에 들어갑니다."
+        } else if analysed.is_none() {
+            // All landmarks, or all points of a curve.
+            "점이 한 자리에 모여 있어 평균과 비교할 수 없습니다."
         } else {
             ""
         };
-        let Some(k) = analysed.filter(|_| words.is_empty()) else {
-            note(
-                ui,
-                pos2(inner.left(), y + 16.0),
-                inner.width(),
-                words,
-                t.quiet,
-            );
+        let study = set.study.as_ref().ok();
+        let far = analysed.zip(study).map(|(k, s)| s.of_specimen(k).distance);
+        let at = pos2(inner.left(), all.top() + 16.0);
+        let Some(far) = far.filter(|_| words.is_empty()) else {
+            note(ui, at, inner.width(), words, t.quiet);
             return;
         };
-        if drawn {
-            let far = self.state.study.of_specimen(k).distance;
-            let words = format!("평균에서 변형한 격자, 평균과의 거리 {far:.3}");
-            let at = pos2(inner.left(), y + 16.0);
+        let paper = all.with_min_y(all.top() + 40.0);
+        // Smaller than this nobody sees how it is bent.
+        if paper.height() < 80.0 {
+            let words = format!("평균과의 거리 {far:.3}");
             note(ui, at, inner.width(), &words, t.quiet);
             return;
         }
-        let head = pos2(inner.left(), y + 20.0);
+        let head = pos2(inner.left(), all.top() + 20.0);
         let title = "평균에서 변형한 격자";
         let r = text(p, head, Align::Min, title, strong(HEAD), t.text);
-        let study = &self.state.study;
-        let far = format!("평균과의 거리 {:.3}", study.of_specimen(k).distance);
+        let far = format!("평균과의 거리 {far:.3}");
         if inner.right() - r.right() > widgets::width(p, &far, regular(BODY)) + 12.0 {
             let end = pos2(inner.right(), head.y);
             text(p, end, Align::Max, far, regular(BODY), t.quiet);
         }
-        let paper = all.with_min_y(y + 40.0);
         draw::mount(p, paper, 0.0);
-        let shape: Vec<_> = study.aligned[k].iter().copied().map(Some).collect();
-        draw::drawing(p, study, &shape, paper);
+        self.sketches.draw_upright(p, &self.state, selected, paper);
         self.seen.insert("bent".to_owned(), paper);
     }
 
-    /// The name of a specimen as the title of a panel, with its genus.
-    pub fn title_of(&self, ui: &Ui, item: &Item, at: Pos2, width: f32, genus: bool) {
+    /// The name of a specimen as the title of a panel, and its group beside it if there is room,
+    /// or else `under` it if that is wanted. `at` is the middle of the first line. Returns where
+    /// the title ends and whether the group is in it.
+    pub fn title_of(
+        &self,
+        ui: &Ui,
+        item: usize,
+        variable: Option<usize>,
+        at: Pos2,
+        width: f32,
+        under: bool,
+    ) -> (f32, bool) {
         let t = theme::of(ui.ctx());
         let p = ui.painter();
-        let wide = widgets::width(p, modan3_demo::GROUPS[item.genus], strong_italic(HEAD)) + 30.0;
-        let room = if genus { width - wide } else { width };
-        let r = text_within(p, at, Align::Min, room, &item.name, strong(TITLE), t.text);
-        if genus {
-            let at = pos2(r.right() + 18.0, at.y + 2.0);
-            draw::marker(p, item.genus, at, 5.5, t, t.side);
-            let name = modan3_demo::GROUPS[item.genus];
-            let at = at + vec2(12.0, 0.0);
-            text(p, at, Align::Min, name, strong_italic(HEAD), t.text);
+        let name = &self.state.set().entries[item].name;
+        let group = self.sign_of(item, variable);
+        let r = widgets::name(ui, at, Align::Min, width, 2, name, strong(TITLE), t.text);
+        let mut end = r.bottom().max(at.y + 16.0);
+        let Some(group) = group else {
+            return (end, true);
+        };
+        let font = if group.taxon {
+            strong_italic(HEAD)
+        } else {
+            strong(HEAD)
+        };
+        let wide = widgets::width(p, group.name, font.clone());
+        let mut sign = pos2(r.right() + 18.0, at.y + 2.0);
+        if r.height() > 40.0 || r.width() + 30.0 + wide > width {
+            if !under {
+                return (end, false);
+            }
+            sign = pos2(at.x + 6.0, end + 12.0);
+            end += 24.0;
         }
+        draw::marker(p, group.sign, sign, 5.5, t, t.side);
+        let (at, room) = (sign + vec2(12.0, 0.0), width - (sign.x + 12.0 - at.x));
+        widgets::name(ui, at, Align::Min, room, 1, group.name, font, t.text);
+        (end, true)
     }
 
-    /// What is known about the chosen specimen, line by line. Returns where that ends.
-    fn facts(&self, ui: &Ui, inner: Rect) -> f32 {
+    /// What is known about the chosen specimen, line by line, without what is `told` already.
+    /// Returns where that ends.
+    fn facts(&self, ui: &Ui, inner: Rect, told: Option<usize>) -> f32 {
         let t = theme::of(ui.ctx());
         let p = ui.painter();
-        let mut y = inner.top();
-        // The first wording that fits.
-        let mut fact = |label: &str, words: &[&str], color| {
-            let at = pos2(inner.left(), y);
-            text(p, at, Align::Min, label, regular(BODY), t.quiet);
-            let at = pos2(inner.left() + 72.0, y);
-            let width = inner.right() - at.x;
-            let words = widgets::fitting(p, width, &regular(BODY), words);
-            text_within(p, at, Align::Min, width, words, regular(BODY), color);
-            y += 22.0;
-        };
-        let item = self.state.item();
-        let work = &item.work;
-        if self.state.has_groups() {
-            fact("산지", &[self.state.localities[item.locality]], t.text);
+        let set = self.state.set();
+        let selected = self.state.selected();
+        let entry = self.state.item();
+
+        let labels = set.variables.iter().map(|v| v.name.as_str());
+        let labels = labels.map(|l| widgets::width(p, l, regular(BODY)) + 12.0);
+        // Long ones take what the values leave, or the smaller half.
+        let values = (0..set.variables.len()).filter_map(|v| self.sign_of(selected, Some(v)));
+        let values = values.map(|v| widgets::width(p, v.name, regular(BODY)) + 18.0);
+        let most = inner.width() - values.fold(0.0, f32::max);
+        let label_width = (labels.fold(LABEL, f32::max)).min(most.max(0.4 * inner.width()));
+        let mut facts: Vec<Fact> = Vec::new();
+        for (v, variable) in set.variables.iter().enumerate() {
+            if let Some(value) = self.sign_of(selected, Some(v)).filter(|_| told != Some(v)) {
+                facts.push(Fact {
+                    sign: (self.sorting() == Some(v)).then_some(value.sign),
+                    font: if value.taxon {
+                        italic(BODY)
+                    } else {
+                        regular(BODY)
+                    },
+                    ..Fact::new(&variable.name, value.name, t.text)
+                });
+            }
         }
-        if let Some(size) = work.centroid_size() {
-            let words = if self.state.set().solid {
-                let decimals = widgets::decimals(size / 1000.0);
-                widgets::decimal(size, decimals)
-            } else {
-                format!("{} px", thousands(size, 1))
+        let variables = facts.len();
+        if let Some(words) = size_text(set, entry) {
+            let words = match set.unit {
+                Unit::Nothing => words,
+                unit => format!("{words} {}", unit.label()),
             };
-            fact("중심 크기", &[&words], t.text);
+            facts.push(Fact::new("중심 크기", &words, t.text));
         }
-        if !work.complete() {
-            let words = format!("{}/{}", work.placed(), work.marks.len());
-            fact("랜드마크", &[&words], t.alert);
+        if !entry.complete() {
+            let words = format!("{}/{}", entry.placed(), entry.landmarks.len());
+            facts.push(Fact::new("랜드마크", &words, t.alert));
         }
-        let (open, absent) = (work.open().collect::<Vec<_>>(), work.absent().collect());
-        for (label, marks) in [("남은 것", open), ("없는 점", absent)] {
+        if self.state.untraced(entry) {
+            let open = || (entry.traces.iter().zip(&set.curves)).filter(|(_, c)| !c.closed);
+            let traced = open().filter(|(trace, _)| trace.len() > 1).count();
+            let words = format!("{traced}/{}", open().count());
+            facts.push(Fact::new("곡선", &words, t.alert));
+        }
+        for (label, marks) in [("남은 것", entry.open()), ("없는 점", entry.absent())] {
             if marks.is_empty() {
                 continue;
             }
-            let all = |name: fn(usize) -> &'static str| {
-                marks
-                    .iter()
-                    .map(|m| name(*m))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            let all = |name: fn(&modan3_study::Landmark) -> &str| {
+                let names = marks.iter().filter_map(|m| set.landmarks.get(*m)).map(name);
+                names.collect::<Vec<_>>().join(", ")
             };
-            let (names, codes) = (all(|m| LANDMARK_NAMES[m].1), all(|m| LANDMARK_NAMES[m].0));
+            let (names, codes) = (all(|l| &l.name), all(|l| &l.code));
             let count = format!("{}개", marks.len());
-            fact(label, &[&names, &codes, &count], t.text);
+            let width = inner.width() - label_width;
+            let words = [names.as_str(), &codes, &count];
+            let whole = marks.len() < 20 && !codes.contains(", ,");
+            let words = if whole { &words[..] } else { &words[2..] };
+            let words = widgets::fitting(p, width, &regular(BODY), words);
+            facts.push(Fact::new(label, words, t.text));
         }
-        if !item.note.is_empty() {
-            fact("메모", &[&item.note], t.text);
+        if !entry.note.is_empty() {
+            facts.push(Fact::new("메모", &entry.note, t.text));
+        }
+        if let Some(why) = self.problem(selected) {
+            facts.push(Fact {
+                whole: true,
+                ..Fact::new("파일", &why, t.alert)
+            });
+        }
+
+        let width = inner.width() - label_width;
+        let height = |f: &Fact| {
+            if f.whole {
+                return note_height(ui, width, &f.words) + 2.0;
+            }
+            20.0 * widgets::name_rows(p, width, 2, &f.words, &f.font) as f32 + 2.0
+        };
+        // Where not all fit, the last variables are what matters least.
+        let mut heights: Vec<f32> = facts.iter().map(height).collect();
+        for v in (0..variables).rev() {
+            if heights.iter().sum::<f32>() > inner.height() {
+                heights.remove(v);
+                facts.remove(v);
+            }
+        }
+        let mut y = inner.top();
+        for (fact, height) in facts.iter().zip(heights) {
+            let at = pos2(inner.left(), y + 10.0);
+            let font = regular(BODY);
+            let room = label_width - 8.0;
+            widgets::name(ui, at, Align::Min, room, 1, &fact.label, font, t.quiet);
+            let mut at = at + vec2(label_width, 0.0);
+            if let Some(sign) = fact.sign {
+                draw::marker(p, sign, at + vec2(5.0, 0.0), 4.5, t, t.side);
+                at.x += 16.0;
+            }
+            if fact.whole {
+                note(ui, pos2(at.x, y), width, &fact.words, fact.color);
+            } else {
+                let font = fact.font.clone();
+                let width = inner.right() - at.x;
+                widgets::name(ui, at, Align::Min, width, 2, &fact.words, font, fact.color);
+            }
+            y += height;
         }
         y
     }
@@ -882,97 +1206,152 @@ impl App {
         let p = ui.painter().with_clip_rect(rect);
         draw::mount(&p, rect, 0.0);
         self.seen.insert("portrait".to_owned(), rect);
-        let set = self.state.set();
-        let item = &set.items[i];
-        if set.solid {
-            let want = if set.named {
-                Want::Solid(i)
-            } else {
-                Want::Opened
-            };
-            let marks = item.work.marks.clone();
-            let camera = Camera::default().turned(Quat::from_rotation_x(-0.35));
-            self.model(ui, rect, ("portrait", 0), want, camera, &marks, 3.5, 0.0);
-        } else if let Some(form) = item.form.filter(|_| item.pictured) {
-            let [w, h] = frame(&form);
-            let middle = modan3_demo::PICTURE.map(|v| v as f64 / 2.0);
-            let low = [middle[0] - 0.5 * w, middle[1] - 0.48 * h];
-            let high = [middle[0] + 0.5 * w, middle[1] + 0.48 * h];
-            let map = Map::fit(low, high, rect, 1.0);
-            self.photograph(&p, i, &map);
-            let state = &self.state;
-            let work = &state.item().work;
-            draw_work(&p, state, &map, 1.25);
-            for (m, mark) in work.marks.iter().enumerate() {
-                if let Some(at) = mark.at {
-                    draw::dot(&p, map.to([at[0], at[1]]), 3.25, LANDMARK_ON_MOUNT);
-                } else if let Some(at) = state.expected(m).filter(|_| !mark.absent) {
-                    draw::missing_on_mount(&p, map.to(at), 7.0);
+        let entry = self.state.item();
+        if entry.model.is_some() {
+            let marks = entry.landmarks.clone();
+            let camera = Camera::default();
+            let dot = (3.5 * draw::crowded(marks.len())).max(1.75);
+            if self.model(ui, rect, ("portrait", 0, 0), i, camera, &marks, dot) {
+                let set = self.state.set();
+                if let Some(solid) = self.pictures.solid(set, i).ready() {
+                    let at = marks.iter().map(|m| {
+                        let at = camera.project(solid.ball.to_unit(m.at()?), rect.size());
+                        Some(rect.min + at)
+                    });
+                    let at: Vec<Option<Pos2>> = at.collect();
+                    draw::wireframe(&p, &set.edges, &at, 1.25, dot + 0.5, |_| true);
                 }
+                return;
             }
-        } else {
-            let shape = self.state.configuration(i);
-            draw::drawing(&p, &self.state.study, &shape, rect);
+            if self.pictures.problem(self.state.set(), i).is_none() {
+                return;
+            }
+        }
+        let entry = self.state.item();
+        let Some(picture) = &entry.picture else {
+            self.sketches.draw(&p, &self.state, i, rect);
+            return;
+        };
+        let tall = f64::from(rect.height() / rect.width());
+        let map = Map::fit(framed(entry, picture, 0.08, tall), rect, 1.0);
+        self.photograph(&p, i, &map);
+        let expected = self.expected();
+        let state = &self.state;
+        draw_work(&p, state, &map, 1.25);
+        let factor = draw::crowded(state.item().landmarks.len());
+        for (m, mark) in state.item().landmarks.iter().enumerate() {
+            if let Some(at) = mark.at() {
+                let at = map.to([at[0], at[1]]);
+                draw::small_dot(&p, at, 3.25, LANDMARK_ON_MOUNT, factor);
+            } else if let Some(at) = expected[m].filter(|_| *mark == Mark::Open) {
+                draw::missing_on_mount(&p, map.to(at), 7.0);
+            }
         }
     }
 
-    /// The whole photograph, or its miniature enlarged until that is made.
-    pub fn photograph(&mut self, p: &Painter, i: usize, map: &Map) {
-        let size = modan3_demo::PICTURE.map(|v| v as f64);
-        let whole = Rect::from_min_max(map.to([0.0; 2]), map.to(size));
+    /// The whole photograph, or its miniature enlarged until that is made. Says whether there is
+    /// anything to see.
+    pub fn photograph(&mut self, p: &Painter, i: usize, map: &Map) -> Loaded<()> {
+        let set = self.state.set();
+        let Some(picture) = set.entries.get(i).and_then(|e| e.picture.as_ref()) else {
+            return Loaded::Nothing;
+        };
+        let place =
+            |[low, high]: modan3_study::Region| Rect::from_min_max(map.to(low), map.to(high));
+        let whole = place([[0.0; 2], picture.size.map(|v| v as f64)]);
         p.rect_filled(whole, 0.0, theme::MOUNT);
         let pixels = whole.width() * p.pixels_per_point();
-        if let Some(picture) = self.pictures.picture(Want::Photo(i), pixels) {
-            draw::image(p, whole, 0.0, picture);
-        } else if let Some(picture) = self.pictures.picture(Want::Thumb(i), f32::INFINITY)
-            && let Some(form) = self.state.study.entries.get(i).map(|e| e.form)
+        let mut shown = self.pictures.whole(set, i, pixels);
+        if let Loaded::Waiting = shown
+            && let Some(thumb) = self.pictures.thumb(set, i, f32::INFINITY).ready()
         {
-            let part = frame(&form).map(|v| (v * map.scale) as f32);
-            let part = Rect::from_center_size(whole.center(), part.into());
-            draw::image(p, part, 0.0, picture);
+            shown = Loaded::Ready(thumb);
         }
+        shown.map(|s| draw::image(p, place(s.region), 0.0, s.texture))
+    }
+}
+
+/// The least from the names of the facts to the facts.
+const LABEL: f32 = 72.0;
+
+struct Fact {
+    label: String,
+    words: String,
+    color: Color32,
+    font: eframe::egui::FontId,
+    /// A sentence, not a name: nothing of it is left out.
+    whole: bool,
+    /// What stands before it, if it says to which group the specimen belongs.
+    sign: Option<Option<usize>>,
+}
+
+impl Fact {
+    fn new(label: &str, words: &str, color: Color32) -> Self {
+        Self {
+            label: label.to_owned(),
+            words: words.to_owned(),
+            color,
+            font: regular(BODY),
+            whole: false,
+            sign: None,
+        }
+    }
+}
+
+/// With one more decimal than on the sheet.
+fn size_text(set: &Set, entry: &Entry) -> Option<String> {
+    Some(thousands(entry.size()?, set.decimals))
+}
+
+fn size_title(set: &Set) -> String {
+    match set.unit {
+        Unit::Nothing => "중심 크기".to_owned(),
+        unit => format!("중심 크기 ({})", unit.label()),
     }
 }
 
 /// Wireframe and curves of the chosen specimen on its photograph.
 pub fn draw_work(p: &Painter, state: &State, map: &Map, width: f32) {
-    let work = &state.item().work;
-    for trace in &work.traces {
-        draw::curve_on_mount(p, &map.all(trace), false, width + 0.25);
+    let (set, entry) = (state.set(), state.item());
+    for (trace, curve) in entry.traces.iter().zip(&set.curves) {
+        if !curve.closed && !trace.is_empty() {
+            draw::curve_on_mount(p, &map.all(trace), false, width + 0.25);
+        }
     }
-    let at: Vec<Option<Pos2>> = work
-        .marks
-        .iter()
-        .map(|m| m.at.map(|a| map.to([a[0], a[1]])))
-        .collect();
-    draw::wireframe(p, &at, width, 3.75, |_| true);
+    let at = entry.landmarks.iter();
+    let at: Vec<Option<Pos2>> = at.map(|m| m.at().map(|a| map.to([a[0], a[1]]))).collect();
+    draw::wireframe(p, &set.edges, &at, width, 3.75, |_| true);
 }
 
-struct Columns {
-    left: f32,
-    name: f32,
-    genus: Option<f32>,
-    locality: f32,
-    /// Its right edge.
-    size: f32,
-    remark: f32,
-    right: f32,
-}
-
-/// The empty ring and 17/18 of an unfinished specimen, ending at `end`. Nothing for the others. Returns where it begins.
-pub fn missing(p: &Painter, end: Pos2, item: &Item, t: &Theme) -> f32 {
-    if item.work.complete() {
-        return end.x;
+/// The empty ring and 17/18 of an unfinished specimen, ending at `end`. Nothing for the others.
+pub fn missing(p: &Painter, end: Pos2, entry: &Entry, t: &Theme) {
+    if !entry.complete() {
+        missing_in(p, end, entry, t.alert);
     }
-    missing_in(p, end, item, t.alert)
 }
 
-fn missing_in(p: &Painter, end: Pos2, item: &Item, color: Color32) -> f32 {
-    let words = format!("{}/{}", item.work.placed(), item.work.marks.len());
-    let r = text(p, end, Align::Max, words, strong(BODY), color);
-    let ring = pos2(r.left() - 10.0, end.y);
-    draw::empty_ring(p, ring, color);
-    ring.x - 6.0
+fn missing_in(p: &Painter, end: Pos2, entry: &Entry, color: Color32) {
+    let r = text(
+        p,
+        end,
+        Align::Max,
+        missing_words(entry),
+        strong(BODY),
+        color,
+    );
+    draw::empty_ring(p, pos2(r.left() - 10.0, end.y), color);
+}
+
+/// How much room [`missing`] takes, with a gap before it.
+pub fn missing_width(p: &Painter, entry: &Entry) -> f32 {
+    if entry.complete() {
+        return 0.0;
+    }
+    widgets::width(p, &missing_words(entry), strong(BODY)) + 20.0
+}
+
+fn missing_words(entry: &Entry) -> String {
+    format!("{}/{}", entry.placed(), entry.landmarks.len())
 }
 
 /// In lower case, and Korean taken apart into the letters that are typed: a syllable that is still

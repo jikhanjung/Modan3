@@ -1,62 +1,63 @@
 // The shape space: axes and groups, the plot, and the shape at a position in it.
 
-import { $, asObject, choice, choose, code, current, data, edited, invoke, latest, make, meaning, sets, state, taxon, written } from "./state.js";
-import { DARK, LIGHT, apart, beside, casedCurve, casedWires, context, curvesOf, disc, dot, grid, gridLines, line, mark, markIcon, paint, shape, tag } from "./draw.js";
-import { genus } from "./library.js";
+import { $, ask, asObject, choice, choose, code, current, edited, lacking, latest, make, meaning, more, state, written } from "./state.js";
+import { DARK, LIGHT, apart, around, beside, casedCurve, casedWires, context, crowded, curvesOf, disc, dots, grid, gridLines, line, lines, mark, markIcon, paint, shape, signColour, tag } from "./draw.js";
+import { chooser, groupMark, titleOf } from "./library.js";
+import { FONT, clipped, nameIn, putName, widthOf } from "./names.js";
 import { cutout } from "./pictures.js";
-import { paintSheet, trouble } from "./surface.js";
+import { paintSheet, usable } from "./surface.js";
 
 const PAGE = $("#space");
 const PLOT = $("#plot");
 /** Around the plot: the name of an axis above it, and nothing beside it. */
 const ABOVE = 44;
 const BESIDE = 24;
+/** How near to the number of the position, along each axis, there is room for no other. */
+const COVERED = [48, 18];
 /** How near to the frame a position can be. */
 const INSIDE = 14;
-const LISTED = 6;
 
-const view = {
+/** How it is before anything is chosen. */
+const fresh = () => ({
   axes: [0, 1],
-  by: "group",
+  /** The variable that gives the colours. */
+  by: state.set?.grouping ?? null,
   hidden: new Set(),
-  edge: "hull",
   /** A place in the plot, or a specimen whose own shape is shown. */
   at: [0, 0],
   specimen: null,
-  factor: 1,
-  show: { photograph: true, grid: true, mean: true, moved: true },
-};
+});
+const view = { ...fresh(), edge: "hull", factor: 1, show: { photograph: true, grid: true, mean: true, moved: true } };
+/** The set that all of this is of, if its shapes can be compared. */
+let set = null;
 let plot = null;
 let bent = null;
 let near = null;
 let hold = null;
 
 export function start() {
-  axesPanel();
-  choice($("#by"), [["group", "속"], ["locality", "산지"]], view.by, (by) => {
-    view.by = by;
-    view.hidden.clear();
-    askPlot();
-  });
   choice($("#edges"), [["hull", "볼록 껍질"], ["ellipse", "90% 타원"], ["", "없음"]], view.edge, (edge) => {
     view.edge = edge;
     drawPlot();
   });
   const layers = [["photograph", "사진"], ["grid", "격자"], ["mean", "평균"], ["moved", "이동"]];
   $("#layers").replaceChildren(
-    ...layers.map(([key, text]) => check(text, true, (on) => {
-      view.show[key] = on;
-      drawShape();
-      words();
-    })),
+    ...layers.map(([key, text]) => {
+      const layer = check(text, true, (on) => {
+        view.show[key] = on;
+        drawShape();
+        words();
+      });
+      layer.dataset.layer = key;
+      return layer;
+    }),
   );
   choice($("#factor .choice"), [1, 2, 3].map((n) => [n, `${n}배`]), 1, (factor) => {
     view.factor = factor;
     askShape();
   });
-  $("#elsewhere button").addEventListener("click", () => choose(sets.photos.specimens[sets.photos.chosen]));
   // The lists below it and the window change its height.
-  new ResizeObserver(() => PAGE.hidden || askShape()).observe($("#shape-box"));
+  new ResizeObserver(() => PAGE.hidden || !plot || askShape()).observe($("#shape-box"));
   PLOT.addEventListener("pointerdown", press);
   PLOT.addEventListener("pointermove", move);
   PLOT.addEventListener("pointerup", release);
@@ -72,10 +73,11 @@ function check(text, checked, change, ...more) {
 
 function axesPanel() {
   const rows = [make("span"), make("span"), make("span"), make("span", { className: "small" }, "가로"), make("span", { className: "small" }, "세로")];
-  data.explained.slice(0, LISTED).forEach((share, k) => {
+  const { explained } = set.analysis;
+  explained.forEach((share, k) => {
     const used = view.axes.includes(k) ? "used" : "";
     const bar = make("span", { className: `bar ${used}` }, make("span"));
-    bar.firstChild.style.width = `${(100 * share) / data.explained[0]}%`;
+    bar.firstChild.style.width = `${(100 * share) / explained[0]}%`;
     rows.push(make("span", { className: used }, `PC${k + 1}`), bar, make("span", { className: `number ${used}` }, `${written(100 * share, 1)}%`));
     for (const side of [0, 1]) {
       const dial = make("input", { type: "radio", className: "dial", name: `axis${side}`, checked: view.axes[side] === k });
@@ -95,36 +97,60 @@ function axesPanel() {
   $("#axes").replaceChildren(...rows);
 }
 
+/** The variable that gives the colours, and its groups. */
+function coloursPanel() {
+  $("#colours").hidden = !set.groupings.length;
+  $("#by").hidden = set.groupings.length < 2;
+  $("#only").hidden = set.groupings.length !== 1;
+  putName($("#only"), set.variables[view.by]?.name ?? "", FONT.text, 170);
+  chooser($("#by"), set.groupings.map((g) => [g.variable, set.variables[g.variable].name]), view.by, (by) => {
+    view.by = by;
+    view.hidden.clear();
+    askPlot();
+  });
+}
+/** The name of a group of the plot. Those of all the others are no names of taxa. */
+const groupName = ({ name, sign }, font, room) => {
+  const taxon = view.by !== null && set.variables[view.by].taxon && sign !== null;
+  return nameIn(taxon ? "i" : "span", name, FONT[taxon ? "taxon" : font], room);
+};
 function groupsPanel() {
   $("#groups").replaceChildren(
     ...plot.groups.map((group, i) => {
-      const name = make(view.by === "group" ? "i" : "span", {}, group.name);
-      return check([markIcon(i), name], !view.hidden.has(i), (on) => {
+      const count = group.members.length.toLocaleString("ko");
+      const name = groupName(group, "text", 152 - widthOf(count, FONT.text));
+      return check([markIcon(group.sign), name], !view.hidden.has(i), (on) => {
         if (on) view.hidden.delete(i);
         else view.hidden.add(i);
         drawPlot();
-      }, make("span", { className: "end" }, String(group.members.length)));
+      }, make("span", { className: "end" }, count));
     }),
   );
-  const missing = data.photos.length - plot.members.length;
+  const missing = Object.entries(lacking).map(([what, text]) => [text, set.specimens.filter((s) => s.lacks === what).length]);
   // Divided by hand, so that no word stands alone on the last line.
-  $("#left-out").replaceChildren(make("p", {}, `덜 찍은 표본 ${missing}개는\n분석에서 빠졌습니다.`));
-  if (edited()) $("#left-out").append(make("p", {}, "바뀐 랜드마크는\n다음 분석에 들어갑니다."));
+  $("#left-out").replaceChildren(
+    ...missing.filter(([, n]) => n).map(([text, n]) => make("p", {}, `${text} 표본 ${n.toLocaleString("ko")}개는\n분석에서 빠졌습니다.`)),
+    ...(set.analysis.caution ? [make("p", {}, set.analysis.caution)] : []),
+    ...(edited(set) ? [make("p", {}, "바뀐 랜드마크는\n다음 분석에 들어갑니다.")] : []),
+  );
 }
 
 // The plot ------------------------------------------------------------------------------
 
-/** Height and width of the shapes beside the axes. */
+/** The room for a shape beside the axes: that of the mean and a little more, and how many
+ *  pixels a unit of the mean has there. */
 function figureSize() {
-  const [low, high] = bounds(data.mean);
-  const height = Math.round(Math.max(80, Math.min(96, PLOT.clientHeight / 9)));
-  return [height, (height * (high[0] - low[0])) / (high[1] - low[1])];
+  const [low, high] = around(set.analysis.mean, 0);
+  const [w, h] = [0, 1].map((k) => high[k] - low[k]);
+  // A very wide one must leave room for the plot, and a flat one may have no height at all.
+  const k = Math.min(Math.max(80, Math.min(96, PLOT.clientHeight / 9)) / h, Math.min(150, PLOT.clientWidth / 5) / w);
+  return { k, width: Math.max(24, Math.round(1.1 * w * k)), height: Math.max(24, Math.round(1.1 * h * k)) };
 }
 const box = () => {
   const [w, h] = [PLOT.clientWidth, PLOT.clientHeight];
-  const [height, width] = figureSize();
+  const { width, height } = figureSize();
   // The shapes, the numbers and, below, the name of the axis.
-  const [x, below] = [Math.round(16 + width + 64), 34 + height + 32];
+  const [x, below] = [16 + width + 64, 34 + height + 30];
   return { x, y: ABOVE, w: Math.max(50, w - x - BESIDE), h: Math.max(50, h - below - ABOVE) };
 };
 const onPlot = ([u, v]) => {
@@ -139,9 +165,16 @@ const fromPlot = (px, py) => {
   return [inside(plot.low[0] + (px - x) * k, 0), inside(plot.low[1] + (y + h - py) * k, 1)];
 };
 
+/** Whether nobody has gone to another set, also on another screen. */
+const still = (now) => now === set && now === state.set;
+
 const askPlot = latest(async () => {
+  const now = set;
+  if (!now || !still(now)) return;
   const { w, h } = box();
-  plot = await invoke("plot", { request: { axes: view.axes, by_locality: view.by === "locality", size: [w, h] } });
+  const made = await ask("plot", now, { request: { axes: view.axes, by: view.by, size: [w, h] } });
+  if (!still(now)) return;
+  plot = made;
   if (view.specimen !== null) view.at = plot.points[plot.members.indexOf(view.specimen)];
   groupsPanel();
   drawPlot();
@@ -162,22 +195,22 @@ function drawPlot() {
       const corners = group[view.edge].map(onPlot);
       return { ...group, corners, line: dense(corners) };
     });
-  for (const { i, line } of borders) {
+  for (const { sign, line } of borders) {
     g.beginPath();
     line.forEach((p) => g.lineTo(...p));
     g.closePath();
     g.globalAlpha = 0.1;
-    g.fillStyle = paint.groups[i];
+    g.fillStyle = signColour(sign);
     g.fill();
     g.globalAlpha = 0.75;
     g.lineWidth = 1.25;
-    g.strokeStyle = paint.groups[i];
+    g.strokeStyle = signColour(sign);
     g.stroke();
     g.globalAlpha = 1;
   }
-  for (const { i, members } of shown) {
+  for (const { sign, members } of shown) {
     for (const m of members) {
-      mark(g, i, ...onPlot(plot.points[m]), m === near ? 7 : 5);
+      mark(g, sign, ...onPlot(plot.points[m]), m === near ? 7 : 5);
       g.strokeStyle = paint.sheet;
       g.lineWidth = 1.25;
       g.stroke();
@@ -197,14 +230,24 @@ function drawPlot() {
 
   // Names stand where they cover nothing.
   const points = shown.flatMap(({ members }) => members.map((m) => onPlot(plot.points[m])));
-  const taken = [[px - 14, py - 14, px + 14, py + 14]];
-  if (view.specimen === null) disc(g, place, 2.5, paint.hand);
-  else taken.push(nameSpecimen(g, area, place, points));
+  const taken = [[px - 14, py - 14, px + 14, py + 14], [area.x, py - 1, px, py + 1], [px - 1, py, px + 1, area.y + h]];
+  if (view.specimen === null) {
+    disc(g, place, 2.5, paint.hand);
+  } else {
+    // Others can lie on the same place.
+    const m = plot.members.indexOf(view.specimen);
+    mark(g, plot.groups.find((group) => group.members.includes(m))?.sign ?? null, px, py, 6.5);
+    g.strokeStyle = paint.sheet;
+    g.stroke();
+    const name = nameSpecimen(g, area, place, points);
+    if (name) taken.push(name);
+  }
   nameBorders(g, area, borders, points, taken);
 }
 
 /** Zero lines, the axes with their numbers and names, and the shapes at their ends. */
 function drawAxes(g, { x, y, w, h }, place) {
+  const { mean } = set.analysis;
   const [right, below] = [x + w, y + h];
   const zero = onPlot([0, 0]);
   line(g, [[x, zero[1]], [right, zero[1]]], paint.line, 1);
@@ -213,32 +256,38 @@ function drawAxes(g, { x, y, w, h }, place) {
   g.font = "12px Plex";
   g.fillStyle = paint.quiet;
   g.textBaseline = "middle";
+  // As many digits as the step has, which both axes share.
+  const digits = Math.max(0, -Math.floor(Math.log10(plot.ticks[0][1] - plot.ticks[0][0]) + 1e-6)) || 0;
   for (const value of plot.ticks[0]) {
     const [at] = onPlot([value, 0]);
     line(g, [[at, below], [at, below + 5]], paint.edge, 1);
     g.textAlign = "center";
-    // The number of the position covers its neighbours.
-    if (Math.abs(at - place[0]) > 48) g.fillText(written(value, 2), at, below + 17);
+    if (Math.abs(at - place[0]) > COVERED[0]) g.fillText(written(value, digits), at, below + 17);
   }
   for (const value of plot.ticks[1]) {
     const at = onPlot([0, value])[1];
     line(g, [[x - 5, at], [x, at]], paint.edge, 1);
     g.textAlign = "right";
-    if (Math.abs(at - place[1]) > 18) g.fillText(written(value, 2), x - 10, at);
+    if (Math.abs(at - place[1]) > COVERED[1]) g.fillText(written(value, digits), x - 10, at);
   }
 
-  const [height, width] = figureSize();
+  const { width, height, ...figures } = figureSize();
+  // Dots alone need more between two shapes to be seen as two.
+  const gap = set.edges ? 12 : 28;
+  /** Where the shapes of an axis can be. */
+  const rooms = [[x - 8, right + BESIDE - 8], [y - 8, PLOT.clientHeight - 8]];
+  // The shapes at the ends can be larger than the mean.
+  const [low, high] = around(mean, 0);
+  const reach = [0, 1].map((k) => 2 * Math.max(...[mean, ...plot.ends.flat().map((end) => end.shape)].flat().map((p) => Math.abs(p[k] - (low[k] + high[k]) / 2))));
+  const room = [width, height].map((size, axis) => Math.min(size, (rooms[axis][1] - rooms[axis][0] - 2 * gap) / 3));
+  const k = Math.min(figures.k, room[0] / reach[0], room[1] / reach[1]);
   for (const axis of [0, 1]) {
     // From left to right and from top to bottom, with the mean between the ends.
     const ends = axis ? [...plot.ends[1]].reverse() : plot.ends[0];
     const at = ends.map(({ value }) => (axis ? onPlot([0, value])[1] : onPlot([value, 0])[0]));
-    const room = axis ? height + 12 : width + 16;
-    const [first, last] = axis ? [y + height / 2 - 8, PLOT.clientHeight - height / 2 - 8] : [x + width / 2 - 8, right + BESIDE - width / 2 - 8];
-    const middle = zero[axis];
-    // An axis on which the specimens differ little is short: then they stand beyond its ends.
-    const places = [Math.max(first, Math.min(at[0], middle - room)), middle, Math.min(last, Math.max(at[1], middle + room))];
-    [ends[0].shape, data.mean, ends[1].shape].forEach((shape, i) => {
-      figure(g, shape, axis ? [16 + width / 2, places[i]] : [places[i], below + 34 + height / 2], height, i !== 1);
+    const places = spread([at[0], zero[axis], at[1]], room[axis] + gap, rooms[axis].map((v, i) => v + (i ? -1 : 1) * (room[axis] / 2)));
+    [ends[0].shape, mean, ends[1].shape].forEach((shape, i) => {
+      figure(g, shape, axis ? [16 + width / 2, places[i]] : [places[i], below + 34 + height / 2], k, i !== 1);
     });
   }
 
@@ -246,9 +295,19 @@ function drawAxes(g, { x, y, w, h }, place) {
   axisName(g, 1, x, y - 20);
 }
 
+/** Three places in a row, moved until they are at least so far from each other and between the
+ *  first and the last that there can be. */
+function spread([a, b, c], least, [first, last]) {
+  a = Math.max(first, Math.min(a, b - least));
+  b = Math.max(b, a + least);
+  c = Math.min(last, Math.max(c, b + least));
+  b = Math.min(b, c - least);
+  return [Math.min(a, b - least), b, c];
+}
+
 /** The name of an axis and its share, to the left of a place. */
 function axisName(g, axis, x, y) {
-  const parts = [["600", paint.text, `PC${view.axes[axis] + 1}`], ["400", paint.quiet, `${written(100 * data.explained[view.axes[axis]], 1)}%`]];
+  const parts = [["600", paint.text, `PC${view.axes[axis] + 1}`], ["400", paint.quiet, `${written(100 * set.analysis.explained[view.axes[axis]], 1)}%`]];
   g.textAlign = "left";
   const widths = parts.map(([weight, , text]) => {
     g.font = `${weight} 13px Plex`;
@@ -264,12 +323,12 @@ function axisName(g, axis, x, y) {
 }
 
 /** A shape as a small drawing, over the mean if it is another one. */
-function figure(g, at, [x, y], size, compared) {
-  const [low, high] = bounds(data.mean);
-  const k = size / (high[1] - low[1]);
+function figure(g, at, [x, y], k, compared) {
+  const { mean } = set.analysis;
+  const [low, high] = around(mean, 0);
   const to = (p) => [x + (p[0] - (low[0] + high[0]) / 2) * k, y + (p[1] - (low[1] + high[1]) / 2) * k];
-  if (compared) shape(g, data.mean.map(to), paint.edge, 0.75);
-  shape(g, at.map(to), paint.text, 1.25, paint.curve, 1.5);
+  if (compared) shape(g, set, mean.map(to), paint.edge, 0.75, 1.75);
+  shape(g, set, at.map(to), paint.text, 1.25, 2.25, paint.curve, 1.5);
 }
 
 /** A closed line with a point every few pixels. */
@@ -281,27 +340,28 @@ function dense(corners) {
   });
 }
 
-const boxAround = ([x, y], w, h) => [x - w / 2, y - h / 2, x + w / 2, y + h / 2];
 const overlap = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
 const within = (a, { x, y, w, h }) => a[0] > x + 4 && a[1] > y - 16 && a[2] < x + w + 16 && a[3] < y + h - 4;
 
-/** Beside, above or below the ring, where the name covers the fewest others. */
-function nameSpecimen(g, area, [px, py], points) {
-  const { name } = data.photos[view.specimen];
-  g.font = "600 13px Plex";
-  const w = g.measureText(name).width + 6;
-  const places = [[1, 0], [0, -1], [-1, 0], [0, 1]].map(([u, v]) => boxAround([px + u * (16 + w / 2), py + v * 24], w, 18));
-  const covered = (box) => points.filter((p) => apart(box, p) < 5).length + (within(box, area) ? 0 : 100);
-  const best = places.reduce((a, b) => (covered(b) < covered(a) ? b : a));
+/** The name beside the ring, where it covers no point. Without a free place there is none: it
+ *  is the title on the right. */
+function nameSpecimen(g, area, place, points) {
+  const name = clipped(set.specimens[view.specimen].name, FONT.bold, Math.min(220, area.w / 2));
+  const w = widthOf(name, FONT.bold) + 4;
+  // First to the right and above, away from the lines to the axes.
+  const boxes = [0, -2, -1, -3, 1, 4, 2, 3].map((eighth) => beside(place, (eighth * Math.PI) / 4, 16, w, 18));
+  const free = boxes.find((box) => within(box, area) && !points.some((p) => apart(box, p) < 5));
+  if (!free) return null;
+  g.font = FONT.bold;
   g.textAlign = "center";
   g.textBaseline = "middle";
   g.strokeStyle = paint.sheet;
   g.lineWidth = 4;
-  const at = [name, (best[0] + best[2]) / 2, (best[1] + best[3]) / 2 + 0.5];
+  const at = [name, (free[0] + free[2]) / 2, (free[1] + free[3]) / 2 + 0.5];
   g.strokeText(...at);
   g.fillStyle = paint.text;
   g.fillText(...at);
-  return best;
+  return free;
 }
 
 /** The names of the groups with their marks, just outside their borders, far from the other
@@ -315,11 +375,14 @@ function nameBorders(g, area, borders, points, taken) {
     });
     return odd;
   };
-  g.font = `${view.by === "group" ? "italic " : ""}13px Plex`;
   g.textAlign = "left";
   g.textBaseline = "middle";
   for (const border of borders) {
-    const w = g.measureText(border.name).width + 18;
+    // Only of the variables: without one there is a single group without a name.
+    if (!border.name) continue;
+    const font = border.sign !== null && set.variables[view.by].taxon ? FONT.taxon : FONT.text;
+    const name = clipped(border.name, font, 160);
+    const w = widthOf(name, font) + 18;
     const others = borders.filter((b) => b !== border);
     const middle = [0, 1].map((k) => border.line.reduce((sum, p) => sum + p[k], 0) / border.line.length);
     let [best, least] = [null, Infinity];
@@ -337,12 +400,12 @@ function nameBorders(g, area, borders, points, taken) {
     if (!best) continue;
     taken.push([best[0] - 6, best[1] - 4, best[2] + 6, best[3] + 4]);
     const y = (best[1] + best[3]) / 2;
-    mark(g, border.i, best[0] + 5, y, 4.5);
+    mark(g, border.sign, best[0] + 5, y, 4.5);
+    g.font = font;
     g.fillStyle = paint.text;
-    g.fillText(border.name, best[0] + 16, y + 0.5);
+    g.fillText(name, best[0] + 16, y + 0.5);
   }
 }
-const bounds = (points) => [Math.min, Math.max].map((f) => [0, 1].map((k) => f(...points.map((p) => p[k]))));
 
 /** The specimen under the pointer, as an index into the points of the plot. */
 function under(x, y) {
@@ -364,8 +427,10 @@ function hover(m) {
   const tip = $("#tip");
   tip.hidden = m === null;
   if (m === null) return;
-  const s = data.photos[plot.members[m]];
-  tip.replaceChildren(make("b", {}, s.name), view.by === "group" ? make("i", {}, taxon(s)) : make("span", {}, s.locality));
+  const s = set.specimens[plot.members[m]];
+  const value = view.by === null ? null : s.values[view.by];
+  const { values, taxon } = set.variables[view.by] ?? {};
+  tip.replaceChildren(make("b", {}, s.name), ...(value === null ? [] : [make(taxon ? "i" : "span", {}, values[value])]));
   const [x, y] = onPlot(plot.points[m]);
   const left = x + 14 + tip.offsetWidth > PLOT.clientWidth ? x - 14 - tip.offsetWidth : x + 14;
   Object.assign(tip.style, { left: `${left}px`, top: `${Math.max(4, y - 40)}px` });
@@ -388,7 +453,7 @@ function move(e) {
 function release() {
   const was = hold;
   hold = null;
-  if (was && !was.moved && was.m !== null) choose(data.photos[plot.members[was.m]]);
+  if (was && !was.moved && was.m !== null) choose(set.specimens[plot.members[was.m]]);
 }
 function moveTo(e) {
   view.specimen = null;
@@ -399,15 +464,9 @@ function moveTo(e) {
 
 // The shape there --------------------------------------------------------------------------
 
-/** The photograph stays with the chosen specimen, so that one sees it change. */
-function source() {
-  const s = current();
-  if (s.photograph && s.analysed) return s.photo;
-  const close = bent?.nearest.find(([i]) => data.photos[i].photograph);
-  return close ? close[0] : null;
-}
-
 const askShape = latest(async () => {
+  const now = set;
+  if (!now || !still(now)) return;
   const canvas = $("#shape-box canvas");
   const request = {
     axes: view.axes,
@@ -415,14 +474,13 @@ const askShape = latest(async () => {
     specimen: view.specimen,
     factor: view.factor,
     aspect: canvas.clientWidth / Math.max(1, canvas.clientHeight),
+    // It stays with the chosen specimen, so that one sees it change.
+    photograph: current().index,
   };
-  let photograph = source();
-  bent = await invoke("shape", { request: { ...request, photograph } });
-  if (photograph === null && source() !== null) {
-    photograph = source();
-    bent = await invoke("shape", { request: { ...request, photograph } });
-  }
-  bent.source = photograph;
+  const made = await ask("shape", now, { request });
+  if (!still(now)) return;
+  bent = { ...made, source: now.specimens[made.photograph?.specimen] ?? null };
+  PAGE.classList.remove("waiting");
   drawShape();
   words();
 });
@@ -432,88 +490,128 @@ function drawShape() {
   const g = context($("#shape-box canvas"));
   const k = g.w / (bent.high[0] - bent.low[0]);
   const to = ([x, y]) => [(x - bent.low[0]) * k, (y - bent.low[1]) * k];
-  const picture = view.show.photograph && bent.photograph ? cutout(bent.source) : null;
-  if (view.show.grid) grid(g, bent.grid, to);
+  const picture = view.show.photograph && bent.photograph && usable() ? cutout(bent.source, bent.photograph.part) : null;
+  if (view.show.grid && bent.grid) grid(g, bent.grid, to);
   if (picture) {
-    // Without WebGL the lines still tell the shape.
-    try {
-      paintSheet(g, picture, bent.photograph, to);
-    } catch (e) {
-      trouble(e);
-    }
-    if (view.show.grid) gridLines(g, bent.grid, to, "rgba(31, 31, 31, 0.2)", 0.75);
+    paintSheet(g, picture.canvas, bent.photograph.grid, to);
+    if (view.show.grid && bent.grid) gridLines(g, bent.grid, to, "rgba(31, 31, 31, 0.2)", 0.75);
   }
-  const [at, mean] = [bent.shape.map(to), data.mean.map(to)];
-  const landmarks = data.landmark_names.length;
-  if (view.show.mean) shape(g, mean, DARK, 0.75);
-  casedWires(g, at, 1.75);
-  for (const c of curvesOf(at)) casedCurve(g, c, 2);
-  for (let i = 0; i < landmarks; i++) {
-    if (view.show.moved) {
-      line(g, [mean[i], at[i]], LIGHT, 5);
-      line(g, [mean[i], at[i]], paint["landmark-on-mount"], 2.5);
-    }
-    dot(g, at[i], 3.5);
+  const [at, mean] = [bent.shape.map(to), set.analysis.mean.map(to)];
+  const landmarks = at.slice(0, set.landmarks.length);
+  if (view.show.mean) shape(g, set, mean, DARK, 0.75, 1.75);
+  casedWires(g, set, at, 1.75);
+  for (const c of curvesOf(set, at)) casedCurve(g, c, 2);
+  if (view.show.moved) {
+    const moves = landmarks.map((p, i) => [mean[i], p]);
+    // The wireframe must stay visible between them.
+    const thin = crowded(moves.length);
+    lines(g, moves, LIGHT, 5 * thin);
+    lines(g, moves, paint["landmark-on-mount"], 2.5 * thin);
   }
+  dots(g, landmarks, 3.5);
 }
 
 function words() {
   if (!bent) return;
-  const s = view.specimen === null ? null : data.photos[view.specimen];
-  $("#shape-head h1").replaceChildren(
-    ...(s ? [make("span", {}, s.name), ...genus(s)] : [make("span", {}, "이 자리의 형상")]),
-    view.factor > 1 ? make("small", {}, `${view.factor}배로 과장`) : "",
-  );
+  const s = view.specimen === null ? null : set.specimens[view.specimen];
+  const factor = view.factor > 1 ? make("small", {}, `${view.factor}배로 과장`) : "";
+  const room = $("#shape-head").clientWidth - 32;
+  $("#shape-head h1").replaceChildren(...(s ? titleOf(s, view.by, room) : ["이 자리의 형상"]), factor);
   const [x, y] = view.axes.map((axis, i) => `PC${axis + 1} ${written(view.at[i], 3)}`);
   $("#shape-head p").textContent = `${x}, ${y}, 평균과의 거리 ${written(bent.distance, 3)}`;
+  const { name, lacks } = current();
+  $("#lacks").hidden = !lacks;
+  if (lacks) $("#lacks").replaceChildren(nameIn("b", name, FONT.bold, room), `: ${lacking[lacks]} 표본이라 분석에 없습니다.`);
   // The photograph of another specimen must not be taken for this one.
-  const whose = view.show.photograph && bent.photograph && bent.source !== view.specimen;
+  const whose = view.show.photograph && bent.photograph && bent.source.index !== view.specimen;
   $("#whose").hidden = !whose;
-  if (whose) $("#whose").textContent = `사진은 ${asObject(data.photos[bent.source].name)} 이 형상으로 휜 것`;
+  if (whose) {
+    const name = clipped(bent.source.name, FONT.text, $("#shape-head").clientWidth - 220);
+    $("#whose").textContent = `사진은 ${asObject(name)} 이 형상으로 휜 것`;
+    $("#whose").title = name === bent.source.name ? "" : bent.source.name;
+  }
 
+  const { near, moves, lines } = listRooms();
+  $("#close").style.gridTemplateColumns = `${near}px ${moves}px`;
+  $("#nearest").style.setProperty("--lines", lines);
   $("#nearest").replaceChildren(
     ...bent.nearest
       .filter(([i]) => i !== view.specimen)
       .slice(0, 3)
       .map(([i, distance]) => {
-        const other = data.photos[i];
-        const row = make("button", { className: "row" }, markIcon(other.group), make("b", {}, other.name), make("span", { className: "end" }, written(distance, 3)));
+        const other = set.specimens[i];
+        const group = groupMark(other, view.by, 0).slice(0, 1);
+        const name = nameIn("b", other.name, FONT.bold, near - BESIDE_NAME, 2);
+        const row = make("button", { className: "row" }, ...group, name, make("span", { className: "end" }, written(distance, 3)));
         row.addEventListener("click", () => choose(other));
         return row;
       }),
   );
   const moved = bent.moved.slice(0, 3).filter(([, distance]) => distance >= 0.0005);
   $("#moved").replaceChildren(
-    ...moved.map(([i, distance]) =>
-      make("div", { className: "row" }, make("b", {}, code(data.photos[0], i)), make("span", { className: "quiet" }, meaning(data.photos[0], i)), make("span", { className: "end" }, written(distance, 3))),
-    ),
+    ...moved.map(([i, distance]) => {
+      const s = current();
+      const short = clipped(code(s, i), FONT.bold, 0.4 * moves);
+      const name = nameIn("span", short ? more(s, i) : meaning(s, i), FONT.text, moves - BESIDE_MOVED - widthOf(short, FONT.bold));
+      return make("div", { className: "row" }, short ? make("b", {}, short) : null, make("span", { className: "quiet" }, name), make("span", { className: "end" }, written(distance, 3)));
+    }),
   );
-  if (!moved.length) $("#moved").append(make("p", { className: "row quiet" }, "평균 형상 그대로입니다."));
+  if (!moved.length) {
+    const curved = bent.distance >= 0.0005 && set.curves.some((c) => !c.closed);
+    $("#moved").append(make("p", { className: "row quiet" }, curved ? "곡선만 다릅니다" : SAME));
+  }
+}
+
+/** What stands beside the names in the lists: mark, number and gaps. */
+const BESIDE_NAME = 80;
+const BESIDE_MOVED = 72;
+const SAME = "평균 형상 그대로입니다";
+/** The width of both lists: the names of specimens get what those of landmarks do not need. The
+ *  same for all positions, so that nothing jumps while one drags. */
+function listRooms() {
+  const all = $("#close").clientWidth - 24;
+  const s = set.specimens[0];
+  const needed = s.landmarks.map((_, i) => widthOf(code(s, i), FONT.bold) + widthOf(code(s, i) ? more(s, i) : meaning(s, i), FONT.text));
+  const moves = Math.floor(Math.min(all / 2, Math.max(widthOf("많이 움직인 곳", FONT.group) + 24, widthOf(SAME, FONT.text) + 24, ...needed.map((w) => w + BESIDE_MOVED))));
+  const near = all - moves;
+  const long = set.specimens.some((s) => widthOf(s.name, FONT.bold) > near - BESIDE_NAME);
+  return { near, moves, lines: long ? 2 : 1 };
 }
 
 // --------------------------------------------------------------------------------------------
 
 export function refresh() {
-  const here = state.set === "photos";
-  for (const part of PAGE.children) part.hidden = (part.id === "elsewhere") === here;
-  if (!here) return;
-  const s = current();
-  if (s.analysed) view.specimen = s.photo;
+  const next = state.set.analysis ? state.set : null;
+  if (set !== next) {
+    [set, plot, bent, near] = [next, null, null, null];
+    $("#tip").hidden = true;
+    // What is there is of another set.
+    PAGE.classList.add("waiting");
+    Object.assign(view, fresh());
+    if (set) {
+      axesPanel();
+      coloursPanel();
+      const layers = { photograph: set.specimens.some((s) => s.picture), grid: !set.solid };
+      for (const [layer, there] of Object.entries(layers)) $(`#layers [data-layer=${layer}]`).hidden = !there;
+    }
+  }
+  PAGE.classList.toggle("without", !set);
+  $("#space .nothing").textContent = state.set.specimens.length ? state.set.why ?? "" : "표본이 없습니다.";
+  if (!set) return;
+  if (current().analysed) view.specimen = current().index;
+  // One that is not in the analysis has no shape to show: then it is the mean.
+  else if (view.specimen !== null) Object.assign(view, { specimen: null, at: [0, 0] });
   askPlot();
 }
-export function changed(what) {
+export function changed(what, s) {
   if (PAGE.hidden) return;
   if (what === "chosen") refresh();
-  if (what === "repaint" && state.set === "photos") {
-    drawPlot();
-    drawShape();
-  }
-}
-export function pictureArrived(photo) {
-  if (!PAGE.hidden && bent?.source === photo) drawShape();
+  if (!plot || !bent) return;
+  if (what === "repaint") drawPlot();
+  if (what === "repaint" || (what === "picture" && s === bent.source)) drawShape();
 }
 export function resized() {
-  if (state.set === "photos") askPlot();
+  askPlot();
 }
 /** For the self-test. */
 export const inside = {
@@ -521,10 +619,14 @@ export const inside = {
   /** Where the numbers of the axes are, or the number of the position instead of them. */
   numbers: () => {
     const { x, y, h } = box();
-    return [...plot.ticks[0].map((v) => [onPlot([v, 0])[0], y + h + 17]), ...plot.ticks[1].map((v) => [x - 24, onPlot([0, v])[1]])];
+    const place = onPlot(view.at);
+    const [across, up] = plot.ticks.map((ticks, k) =>
+      ticks.map((v) => onPlot([v, v])[k]).map((at) => (Math.abs(at - place[k]) > COVERED[k] ? at : place[k])),
+    );
+    return [...across.map((at) => [at, y + h + 17]), ...up.map((at) => [x - 24, at])];
   },
   borders: () => plot.groups.map((group) => group[view.edge].map(onPlot)),
   onPlot: (m) => onPlot(plot.points[m]),
   points: () => plot?.points.length ?? 0,
-  ready: () => Boolean(bent && cutout(bent.source)),
+  ready: () => Boolean(bent && (!bent.photograph || cutout(bent.source, bent.photograph.part))),
 };

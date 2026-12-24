@@ -1,6 +1,6 @@
 //! Version consistency (desktop/packaging-release.md §5): the binary reports the
 //! workspace version, and CHANGELOG.md has a section for it, so a version bump cannot
-//! be tagged without release notes.
+//! be tagged without release notes. The lockfiles of the prototypes record it too.
 
 use std::process::Command;
 
@@ -29,4 +29,22 @@ fn changelog_has_section_for_current_version() {
         changelog.lines().any(|l| l.starts_with(&heading)),
         "CHANGELOG.md has no `{heading}` section"
     );
+}
+
+/// The release workflow builds them with `--locked`.
+#[test]
+fn lockfiles_of_the_prototypes_have_the_current_version() {
+    let prototypes = concat!(env!("CARGO_MANIFEST_DIR"), "/../../prototypes");
+    for name in ["demo", "egui", "study", "tauri"] {
+        let path = format!("{prototypes}/{name}/Cargo.lock");
+        let lock =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("could not read {path}: {e}"));
+        let mut lines = lock.lines();
+        assert!(lines.any(|l| l == r#"name = "modan3-core""#), "{path}");
+        assert_eq!(
+            lines.next(),
+            Some(format!(r#"version = "{VERSION}""#).as_str()),
+            "run `cargo update -p modan3-core` in prototypes/{name}"
+        );
+    }
 }

@@ -85,6 +85,14 @@ impl Camera {
         let clip = self.matrix(size).transform_point3(at);
         vec2(0.5 + 0.5 * clip.x, 0.5 - 0.5 * clip.y) * size
     }
+
+    /// The place under `at` that is as far from the viewer as another.
+    pub fn beside(&self, other: Vec3, at: Vec2, size: Vec2) -> Vec3 {
+        let matrix = self.matrix(size);
+        let depth = matrix.transform_point3(other).z;
+        let clip = Vec3::new(2.0 * at.x / size.x - 1.0, 1.0 - 2.0 * at.y / size.y, depth);
+        matrix.inverse().transform_point3(clip)
+    }
 }
 
 #[repr(C)]
@@ -107,20 +115,37 @@ pub struct Scene {
     ghost: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     disc: Geometry,
+    /// What only the drawing needs, for the sizes that were drawn last.
+    sheets: Vec<Sheet>,
 }
 
 struct Target {
     id: egui::TextureId,
     pixels: [u32; 2],
     shown: wgpu::TextureView,
+}
+
+struct Sheet {
+    pixels: [u32; 2],
     samples: wgpu::TextureView,
     depth: wgpu::TextureView,
 }
+
+/// As many sizes as there are on one screen.
+const SHEETS: usize = 5;
 
 /// One view's render target.
 #[derive(Default)]
 pub struct View {
     target: Option<Target>,
+}
+
+impl View {
+    pub fn free(self, state: &RenderState) {
+        if let Some(target) = self.target {
+            state.renderer.write().free_texture(&target.id);
+        }
+    }
 }
 
 const VERTEX: usize = 28;
@@ -219,6 +244,7 @@ impl Scene {
             ghost,
             layout,
             disc: upload(device, &corners, &fan),
+            sheets: Vec::new(),
         }
     }
 
@@ -241,7 +267,7 @@ impl Scene {
     /// landmark in them.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
-        &self,
+        &mut self,
         state: &RenderState,
         view: &mut View,
         model: &Geometry,
@@ -252,8 +278,9 @@ impl Scene {
         dot: f32,
     ) -> egui::TextureId {
         let device = &state.device;
+        let most = device.limits().max_texture_dimension_2d;
         let pixels =
-            [size.x, size.y].map(|v| ((v * pixels_per_point).round() as u32).clamp(1, 8192));
+            [size.x, size.y].map(|v| ((v * pixels_per_point).round() as u32).clamp(1, most));
         let target = match view.target.take() {
             Some(target) if target.pixels == pixels => target,
             old => {
@@ -262,6 +289,10 @@ impl Scene {
                 }
                 Target::new(state, pixels)
             }
+        };
+        let sheet = match self.sheets.iter().position(|s| s.pixels == pixels) {
+            Some(known) => self.sheets.remove(known),
+            None => Sheet::new(device, pixels),
         };
 
         let uniforms = [camera.matrix(size), Mat4::from_quat(camera.rotation)];
@@ -311,7 +342,7 @@ impl Scene {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.samples,
+                    view: &sheet.samples,
                     resolve_target: Some(&target.shown),
                     depth_slice: None,
                     ops: wgpu::Operations {
@@ -320,7 +351,7 @@ impl Scene {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &target.depth,
+                    view: &sheet.depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Discard,
@@ -343,43 +374,59 @@ impl Scene {
             }
         }
         state.queue.submit([encoder.finish()]);
+        self.sheets.insert(0, sheet);
+        self.sheets.truncate(SHEETS);
         view.target.insert(target).id
     }
 }
 
 impl Target {
     fn new(state: &RenderState, pixels: [u32; 2]) -> Self {
-        let texture = |samples, format, usage| {
-            state
-                .device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: None,
-                    size: wgpu::Extent3d {
-                        width: pixels[0],
-                        height: pixels[1],
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: samples,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        };
-        let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let shown = texture(1, COLOR, attach | wgpu::TextureUsages::TEXTURE_BINDING);
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let shown = texture(&state.device, pixels, 1, COLOR, usage);
         let linear = wgpu::FilterMode::Linear;
         let mut renderer = state.renderer.write();
         Self {
             id: renderer.register_native_texture(&state.device, &shown, linear),
             pixels,
             shown,
-            samples: texture(SAMPLES, COLOR, attach),
-            depth: texture(SAMPLES, DEPTH, attach),
         }
     }
+}
+
+impl Sheet {
+    fn new(device: &wgpu::Device, pixels: [u32; 2]) -> Self {
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        Self {
+            pixels,
+            samples: texture(device, pixels, SAMPLES, COLOR, usage),
+            depth: texture(device, pixels, SAMPLES, DEPTH, usage),
+        }
+    }
+}
+
+fn texture(
+    device: &wgpu::Device,
+    [width, height]: [u32; 2],
+    samples: u32,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: samples,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    });
+    texture.create_view(&Default::default())
 }
 
 fn upload(device: &wgpu::Device, corners: &[[f32; 7]], triangles: &[[u32; 3]]) -> Geometry {
@@ -402,8 +449,10 @@ mod tests {
     use super::*;
 
     fn solid() -> Solid {
-        let form = modan3_demo::specimens()[0].form;
-        Solid::new(&form.mesh(60)).expect("the model has a surface")
+        let sets = modan3_study::demo();
+        let model = sets.last().and_then(|s| s.entries[0].model.clone());
+        let mesh = model.expect("the last set is one of scans").mesh();
+        Solid::new(&mesh.expect("it is always there")).expect("the model has a surface")
     }
 
     #[test]
@@ -421,6 +470,18 @@ mod tests {
             assert!((seen - at).length() < 0.05, "step {step}: {seen:?}");
             camera.drag(Quat::IDENTITY, vec2(3.0, 5.0), size);
         }
+    }
+
+    #[test]
+    fn a_point_moves_in_the_plane_of_the_view() {
+        let size = vec2(400.0, 300.0);
+        let camera = Camera::default().turned(Quat::from_rotation_y(0.7));
+        let from = Vec3::new(0.3, -0.2, 0.4);
+        let at = vec2(120.0, 200.0);
+        let to = camera.beside(from, at, size);
+        assert!((camera.project(to, size) - at).length() < 0.01);
+        let away = camera.rotation * (to - from);
+        assert!(away.z.abs() < 1e-4, "{away:?}");
     }
 
     #[test]

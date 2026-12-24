@@ -6,6 +6,26 @@ convention: breaking changes bump MINOR.
 
 ## [Unreleased]
 
+## [0.0.1-alpha.3] - 2026-12-24
+
+The third test build for choosing the GUI toolkit, still not an application to work with. Both
+prototypes now open your own Modan2 library: press "Modan2 자료 열기…" on the first screen and choose
+`Modan2.db`. The original is only read, a copy is made, and changes are not saved. `README.txt` in the
+archive says how to start the programs, what to look at, and where the copy is. The programs are not
+code-signed, so Windows and macOS warn on first start.
+
+### Added
+
+- Both prototypes open Modan2 libraries: "Modan2 자료 열기…", or `Modan2.db` on the command line. The
+  library is copied and the original only read. Pictures, 3D models, variables, curves and wireframes of
+  sets of any kind are shown, also sets with hundreds of landmarks or without pictures.
+- An import can be stopped at any time and says what could not be taken over.
+
+### Changed
+
+- The result of a Modan2 import lists its warnings as data instead of English text.
+- The prototypes say so if the superimposition did not converge.
+
 ## [0.0.1-alpha.2] - 2026-12-24
 
 The second test build for choosing the GUI toolkit, still not an application to work with. The

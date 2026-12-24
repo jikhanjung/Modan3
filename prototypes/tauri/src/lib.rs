@@ -1,88 +1,103 @@
-//! What the window asks for: the demo data, their pictures and meshes, and everything that
+//! What the window asks for: the data sets, their pictures and models, and everything that
 //! has to be computed. No GUI here. What the user changes is kept by the page.
 
-use modan3_core::Error;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
 use modan3_core::curve::resample;
 use modan3_core::efa::Efa;
-use modan3_core::mesh::Mesh;
 use modan3_core::shape::Points;
-use modan3_core::warp::{Grid, Warp};
-use modan3_demo::{
-    CURVES, Entry, Form, GROUPS, Kind, LANDMARK_NAMES, PICTURE, Study, points, specimens, strokes,
+use modan3_core::warp::Grid;
+use modan3_study::{
+    Entry, Mark, Opening, Outcome, Progress, Region, Report, Set, Shelf, Study, demo, opened,
+    points,
 };
 use serde::{Deserialize, Serialize};
 
+mod details;
+mod scan;
 mod space;
+pub use details::Details;
+use scan::Scan;
 pub use space::{Plot, PlotRequest, Shape, ShapeRequest};
 
 type Result<T> = std::result::Result<T, String>;
 
+/// No side of a picture is sent longer than this.
+const LARGEST: usize = 4096;
+/// Models that are kept, since clicks on them are answered from here.
+const MODELS: usize = 3;
+
 pub struct Api {
-    study: Study,
-    scans: Vec<Scan>,
-    /// The last scan is the file given at the start.
-    file: bool,
+    /// Never locked while something slow is done.
+    state: Mutex<State>,
+    /// Set, specimen and model, the last one used first.
+    scans: Mutex<Vec<(u64, usize, Arc<Scan>)>>,
+    /// The set of the file given at the start.
+    given: Option<u64>,
+    /// Why that could not be opened.
     notice: Option<String>,
 }
 
-struct Scan {
+#[derive(Default)]
+struct State {
+    /// Where the copy of a Modan2 library is kept.
+    shelf: Option<Shelf>,
+    imported: Vec<Arc<Set>>,
+    /// The file given at the start and the invented example.
+    own: Vec<Arc<Set>>,
+    opening: Option<Opening>,
+    /// Whether it copies a library, instead of opening the last copy.
+    importing: bool,
+    /// The last copy was opened or replaced, or there is none.
+    settled: bool,
+    report: Option<Report>,
+    failure: Option<String>,
+}
+
+/// The tree of the data sets, and how far an import is.
+#[derive(Serialize)]
+pub struct Overview {
+    sets: Vec<Row>,
+    opening: Option<Busy>,
+    report: Option<Summary>,
+    /// Why the last import failed.
+    failure: Option<String>,
+    given: Option<u64>,
+    notice: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Row {
+    id: u64,
     name: String,
-    mesh: Mesh,
-    centre: [f64; 3],
-    radius: f64,
-    landmarks: Vec<[f64; 3]>,
+    depth: usize,
+    specimens: usize,
+    imported: bool,
 }
 
 #[derive(Serialize)]
-pub struct Overview<'a> {
-    picture: [usize; 2],
-    groups: [&'a str; 3],
-    landmark_names: [(&'a str, &'a str); 18],
-    strokes: Vec<Vec<usize>>,
-    curves: [(&'a str, usize); 2],
-    explained: &'a [f64],
-    mean: &'a [[f64; 2]],
-    photos: Vec<Photo<'a>>,
-    scans: Vec<ScanInfo<'a>>,
-    file: bool,
-    /// Why the file given at the start could not be opened.
-    notice: Option<&'a str>,
+struct Busy {
+    importing: bool,
+    /// Files copied of all files, once they are counted.
+    copied: Option<[usize; 2]>,
 }
 
 #[derive(Serialize)]
-struct Photo<'a> {
-    name: &'a str,
-    group: usize,
-    locality: &'a str,
-    photograph: bool,
-    /// Width and height of the middle part of the picture that holds the specimen.
-    frame: [f64; 2],
-    landmarks: &'a [Option<[f64; 2]>],
-    /// As traced: the curves of [`CURVES`], then the closed outline of the body.
-    traces: Vec<Vec<[f64; 2]>>,
-    size: Option<f64>,
-    analysed: bool,
-}
-
-#[derive(Serialize)]
-struct ScanInfo<'a> {
-    name: &'a str,
-    centre: [f64; 3],
-    radius: f64,
-    triangles: usize,
-    landmarks: &'a [[f64; 3]],
-    size: Option<f64>,
+struct Summary {
+    sentences: Vec<String>,
+    warnings: Vec<String>,
 }
 
 /// A specimen as it stands after the user's changes.
 #[derive(Deserialize)]
 pub struct Draft {
     landmarks: Vec<Option<Vec<f64>>>,
-    /// Open curves, then one closed outline. Empty for a scan.
+    /// For each curve of the set.
     traces: Vec<Vec<[f64; 2]>>,
-    /// Semi-landmarks of each open curve.
+    /// Semi-landmarks of each open curve and harmonics of each closed one.
     counts: Vec<usize>,
-    harmonics: usize,
     /// Whether to bend a grid to it.
     grid: bool,
 }
@@ -90,16 +105,19 @@ pub struct Draft {
 /// What follows from a [`Draft`].
 #[derive(Serialize)]
 pub struct Derived {
-    semi: Vec<Vec<[f32; 2]>>,
-    /// The closed outline again, from its harmonics.
-    outline: Vec<[f32; 2]>,
+    /// The semi-landmarks of each open curve, and each closed one again from its harmonics.
+    /// Empty if it is not traced.
+    curves: Vec<Vec<[f32; 2]>>,
     /// Where the missing landmarks of a photograph probably lie.
     expected: Vec<Option<[f32; 2]>>,
     size: Option<f64>,
     grid: Option<Lattice>,
+    /// Without a model, the rotation that shows it like the mean: the directions of the
+    /// screen (right, up, towards the viewer), one after the other.
+    view: Option<[[f64; 3]; 3]>,
 }
 
-/// A bent grid, light enough to send on every move of the pointer.
+/// A bent grid.
 #[derive(Serialize)]
 pub struct Lattice {
     cells: [usize; 2],
@@ -112,439 +130,327 @@ impl From<Grid> for Lattice {
         Self {
             cells: g.cells,
             nodes: short(&g.nodes),
-            area: g.area.iter().map(|a| rounded(*a, 100.0)).collect(),
+            area: g.area.iter().map(|a| *a as f32).collect(),
         }
+    }
+}
+
+impl From<Report> for Summary {
+    fn from(r: Report) -> Self {
+        Self {
+            sentences: r.sentences(),
+            warnings: r.warnings,
+        }
+    }
+}
+
+impl State {
+    /// Takes over what an import has brought, if it has ended.
+    fn settle(&mut self) {
+        let Some(outcome) = self.opening.as_ref().and_then(Opening::finished) else {
+            return;
+        };
+        self.opening = None;
+        self.settled |= !self.importing;
+        match outcome {
+            Outcome::Opened(sets, report) => {
+                self.imported = sets.into_iter().map(Arc::new).collect();
+                self.report = report;
+                self.settled = true;
+            }
+            Outcome::Empty | Outcome::Stopped => {}
+            Outcome::Failed(why) => self.failure = Some(why),
+        }
+        if !self.settled {
+            // Nothing came of the import, but there may be an older one.
+            self.open_last();
+        }
+    }
+
+    fn open_last(&mut self) {
+        self.importing = false;
+        let shelf = self.shelf.clone();
+        self.opening = shelf.map(|s| Opening::start(s, None, || {}));
     }
 }
 
 impl Api {
-    /// A file that cannot be read gives a notice for the window: on Windows nobody sees
-    /// what a program prints.
-    pub fn open(path: Option<&str>) -> Result<Self> {
-        let mut scans = specimens()
-            .into_iter()
-            .take(6)
-            .map(|s| Scan::new(s.name, s.form.mesh(300), s.form.landmarks_3d()))
-            .collect::<Result<Vec<_>>>()?;
-        let mut notice = None;
-        if let Some(path) = path {
-            let name = file_name(path);
-            match read_mesh(path).and_then(|mesh| Scan::new(name.clone(), mesh, Vec::new())) {
-                Ok(scan) => scans.push(scan),
-                Err(e) => notice = Some(format!("{name} 파일을 열지 못했습니다. {e}")),
+    /// Shows the example and the model in `file`, and begins to open what is on the shelf. A
+    /// file that cannot be read gives a notice for the window: on Windows nobody sees what a
+    /// program prints.
+    pub fn open(shelf: Option<Shelf>, file: Option<&Path>) -> Self {
+        let mut own = demo();
+        let (mut given, mut notice) = (None, None);
+        match file.map(|file| (file, opened(file))) {
+            Some((_, Ok(set))) => {
+                given = Some(set.id);
+                own.insert(0, set);
             }
+            Some((file, Err(why))) => {
+                let name = file.file_name().unwrap_or(file.as_os_str());
+                let name = name.to_string_lossy();
+                notice = Some(format!("{name} 파일을 열지 못했습니다. {why}"));
+            }
+            None => {}
         }
-        Ok(Self {
-            study: Study::new(),
-            file: scans.len() > 6,
-            scans,
+        let mut state = State {
+            shelf,
+            own: own.into_iter().map(Arc::new).collect(),
+            ..State::default()
+        };
+        state.open_last();
+        Self {
+            state: Mutex::new(state),
+            scans: Mutex::default(),
+            given,
             notice,
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.settle();
+        state
+    }
+
+    /// Cheap enough to be asked for several times a second.
+    pub fn overview(&self) -> Overview {
+        let state = self.state();
+        let row = |imported| {
+            move |s: &Arc<Set>| Row {
+                id: s.id,
+                name: s.name.clone(),
+                depth: s.depth,
+                specimens: s.entries.len(),
+                imported,
+            }
+        };
+        let own = state.own.iter().map(row(false));
+        Overview {
+            sets: state.imported.iter().map(row(true)).chain(own).collect(),
+            opening: state.opening.as_ref().map(|o| Busy {
+                importing: state.importing,
+                copied: match o.progress() {
+                    Progress::Reading => None,
+                    Progress::Copying(done, all) => Some([done, all]),
+                },
+            }),
+            report: state.report.clone().map(Summary::from),
+            failure: state.failure.clone(),
+            given: self.given,
+            notice: self.notice.clone(),
+        }
+    }
+
+    /// Begins to copy a Modan2 library, if that is not being done already.
+    /// [`Api::overview`] tells how it goes.
+    pub fn import(&self, database: PathBuf) {
+        let mut state = self.state();
+        if state.opening.is_some() && state.importing {
+            return;
+        }
+        (state.report, state.failure) = (None, None);
+        let Some(shelf) = state.shelf.clone() else {
+            state.failure = Some("자료를 복사해 둘 폴더를 찾지 못했습니다.".to_owned());
+            return;
+        };
+        state.importing = true;
+        // What was being opened from the shelf would be replaced. If this brings nothing it is
+        // opened after all.
+        state.opening = Some(Opening::start(shelf, Some(database), || {}));
+    }
+
+    /// Asks an import to stop after the file that it is copying.
+    pub fn stop(&self) {
+        if let Some(opening) = &self.state().opening {
+            opening.stop();
+        }
+    }
+
+    /// When the program ends: gives an import a moment to clean up after itself.
+    pub fn leave(&self) {
+        // Nobody would see the last copy any more.
+        self.state().settled = true;
+        self.stop();
+        let end = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < end && self.state().opening.is_some() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn set(&self, id: u64) -> Result<Arc<Set>> {
+        let state = self.state();
+        let mut all = state.imported.iter().chain(&state.own);
+        let set = all.find(|s| s.id == id).cloned();
+        set.ok_or_else(|| "이 자료는 이제 없습니다.".to_owned())
+    }
+
+    pub fn details(&self, set: u64) -> Result<Details> {
+        Ok(Details::from(&*self.set(set)?))
+    }
+
+    /// See [`details::coordinates`].
+    pub fn coordinates(&self, set: u64) -> Result<Vec<u8>> {
+        Ok(details::coordinates(&*self.set(set)?))
+    }
+
+    pub fn derive(&self, set: u64, specimen: usize, draft: Draft) -> Result<Derived> {
+        let set = self.set(set)?;
+        let old = entry(&set, specimen)?;
+        if draft.traces.len() != set.curves.len() || draft.counts.len() != set.curves.len() {
+            return Err("no such curves".into());
+        }
+        let marks = draft.landmarks.iter().map(|p| match p.as_deref() {
+            Some([x, y]) => Mark::At([*x, *y, 0.0]),
+            Some([x, y, z]) => Mark::At([*x, *y, *z]),
+            _ => Mark::Open,
+        });
+        let entry = Entry {
+            landmarks: marks.collect(),
+            traces: draft.traces,
+            ..old.clone()
+        };
+        let curves = (set.curves.iter().zip(&entry.traces).zip(&draft.counts))
+            .map(|((curve, trace), count)| {
+                let drawn = if curve.closed {
+                    outline(trace, *count)
+                } else {
+                    resample(&points(trace), *count, false).map(|p| pairs(&p))
+                };
+                // One that is not traced, or only a point.
+                short(&drawn.unwrap_or_default())
+            })
+            .collect();
+        let study = set.study.as_ref().ok();
+        let grid = study.filter(|_| draft.grid).and_then(|study| {
+            let own = pairs(&set.configuration(&entry)?);
+            study.grid_on(&own, 14)
+        });
+        Ok(Derived {
+            curves,
+            expected: expected(&set, &entry),
+            size: entry.size(),
+            grid: grid.map(Lattice::from),
+            view: study
+                .filter(|s| !s.flat() && entry.model.is_none())
+                .and_then(|s| view(s, &entry)),
         })
     }
 
-    pub fn overview(&self) -> Overview<'_> {
-        let photos = self.study.entries.iter().enumerate().map(|(i, e)| Photo {
-            name: &e.name,
-            group: e.group,
-            locality: e.locality,
-            photograph: e.kind == Kind::Photograph,
-            frame: frame(&e.form),
-            landmarks: &e.landmarks,
-            traces: [&e.traces[..], &[e.form.outline(PICTURE)]].concat(),
-            size: e.centroid_size(),
-            analysed: self.study.analysed.contains(&i),
-        });
-        let scans = self.scans.iter().map(|s| ScanInfo {
-            name: &s.name,
-            centre: s.centre,
-            radius: s.radius,
-            triangles: s.mesh.triangles().len(),
-            landmarks: &s.landmarks,
-            size: size(&s.landmarks.iter().map(|p| p.to_vec()).collect::<Vec<_>>()),
-        });
-        Overview {
-            picture: PICTURE,
-            groups: GROUPS,
-            landmark_names: LANDMARK_NAMES,
-            strokes: strokes(),
-            curves: CURVES,
-            explained: &self.study.pca.explained,
-            mean: &self.study.mean,
-            photos: photos.collect(),
-            scans: scans.collect(),
-            file: self.file,
-            notice: self.notice.as_deref(),
-        }
-    }
-
-    pub fn derive(&self, draft: Draft) -> Result<Derived> {
-        let run = || {
-            let expected = self.expected(&draft.landmarks);
-            let all: Option<Vec<Vec<f64>>> = draft.landmarks.into_iter().collect();
-            let closed = draft.traces.get(draft.counts.len());
-            let mut semi = Vec::new();
-            for (trace, count) in draft.traces.iter().zip(&draft.counts) {
-                semi.push(pairs(&resample(&points(trace), *count, false)?));
-            }
-            let outline = match closed {
-                Some(trace) => {
-                    let trace = points(trace);
-                    // The harmonics do not hold the position.
-                    let middle = resample(&trace, 720, true)?.centroid();
-                    let drawn = Efa::from_outline(&trace, draft.harmonics)?.outline(360)?;
-                    let drawn = pairs(&drawn);
-                    drawn
-                        .iter()
-                        .map(|p| [(p[0] + middle[0]) as f32, (p[1] + middle[1]) as f32])
-                        .collect()
-                }
-                None => Vec::new(),
-            };
-            let grid = match &all {
-                Some(all) if draft.grid => self.own_grid(all, &draft.traces),
-                _ => None,
-            };
-            Ok(Derived {
-                semi: semi.iter().map(|s| short(s)).collect(),
-                outline,
-                expected,
-                size: all.as_deref().and_then(size),
-                grid,
-            })
-        };
-        run().map_err(|e: modan3_core::Error| e.to_string())
-    }
-
-    /// The mean bent to the landmarks that are there shows where the others belong.
-    fn expected(&self, landmarks: &[Option<Vec<f64>>]) -> Vec<Option<[f32; 2]>> {
-        let mut out = vec![None; landmarks.len()];
-        let known = landmarks.iter().zip(&self.study.mean);
-        let (from, to): (Vec<[f64; 2]>, Vec<[f64; 2]>) = known
-            .filter_map(|(p, mean)| match p.as_deref() {
-                Some([x, y]) => Some((*mean, [*x, *y])),
-                _ => None,
-            })
-            .unzip();
-        if from.len() == landmarks.len() {
-            return out;
-        }
-        if let Ok(warp) = Warp::new(&points(&from), &points(&to))
-            && let Ok(all) = warp.apply(&points(&self.study.mean[..landmarks.len()]))
-        {
-            for ((slot, at), known) in out.iter_mut().zip(all.iter()).zip(landmarks) {
-                if known.is_none() {
-                    *slot = Some([at[0] as f32, at[1] as f32]);
-                }
-            }
-        }
-        out
-    }
-
-    /// The grid on the mean, bent to a specimen where it lies on its picture.
-    fn own_grid(&self, landmarks: &[Vec<f64>], traces: &[Vec<[f64; 2]>]) -> Option<Lattice> {
-        let entry = Entry {
-            name: String::new(),
-            group: 0,
-            locality: "",
-            kind: Kind::LandmarksOnly,
-            form: self.study.entries[0].form,
-            landmarks: landmarks.iter().map(|p| Some([p[0], p[1]])).collect(),
-            traces: traces.iter().take(CURVES.len()).cloned().collect(),
-        };
-        let shape = entry.configuration()?;
-        let mut grid = self.study.grid(&pairs(&shape), 14);
-        // The mean has no size: only cells that grew less than the others are smaller.
-        let larger = shape.centroid_size() / points(&self.study.mean).centroid_size();
-        for area in &mut grid.area {
-            *area /= larger * larger;
-        }
-        Some(grid.into())
-    }
-
-    /// The middle part of a photograph, reduced by `factor`, as RGBA. The whole of it has
-    /// the size [`PICTURE`] at the factor 1.
+    /// The part of a picture between two corners as RGBA. Beyond its edges it is
+    /// transparent, and with `cut` also around the specimen if that is known.
     pub fn picture(
         &self,
-        photo: usize,
-        factor: f64,
+        set: u64,
+        specimen: usize,
+        part: Region,
         size: [usize; 2],
         cut: bool,
     ) -> Result<Vec<u8>> {
-        let entry = self.study.entries.get(photo).ok_or("no such specimen")?;
-        if !(factor > 0.0 && factor <= 1.0) || size[0] > PICTURE[0] || size[1] > PICTURE[1] {
-            return Err("no such picture".into());
+        let set = self.set(set)?;
+        let picture = entry(&set, specimen)?.picture.as_ref();
+        let there = |k: usize| (1..=LARGEST).contains(&size[k]) && part[0][k] < part[1][k];
+        match picture {
+            Some(picture) if there(0) && there(1) => picture.part(part, size, cut),
+            _ => Err("no such picture".into()),
         }
-        let form = entry.form.scaled(factor);
-        Ok(if cut {
-            form.cutout(size)
-        } else {
-            form.picture(size)
-        })
     }
 
-    /// Little-endian: vertex count, index count, then position, normal and hollowness (f32)
-    /// of each vertex, then the indices (u32). The mesh is centred and has the radius 1.
-    pub fn mesh(&self, scan: usize) -> Result<Vec<u8>> {
-        let scan = self.scans.get(scan).ok_or("no such scan")?;
-        let indices = scan.mesh.triangles().as_flattened();
-        let normals = scan.mesh.normals();
-        let hollow = hollows(&scan.mesh, &normals);
-        let mut out = Vec::with_capacity(8 + 28 * normals.len() + 4 * indices.len());
-        for n in [normals.len(), indices.len()] {
-            out.extend((n as u32).to_le_bytes());
-        }
-        for ((v, n), h) in scan.mesh.vertices().iter().zip(&normals).zip(hollow) {
-            let at = [0, 1, 2].map(|k| (v[k] - scan.centre[k]) / scan.radius);
-            for c in at.iter().chain(n) {
-                out.extend((*c as f32).to_le_bytes());
+    /// See [`Scan::bytes`].
+    pub fn mesh(&self, set: u64, specimen: usize) -> Result<Vec<u8>> {
+        Ok(self.scan(set, specimen)?.bytes())
+    }
+
+    /// See [`Scan::pick`].
+    pub fn pick(
+        &self,
+        set: u64,
+        specimen: usize,
+        origin: [f64; 3],
+        direction: [f64; 3],
+    ) -> Result<Option<[f64; 3]>> {
+        Ok(self.scan(set, specimen)?.pick(origin, direction))
+    }
+
+    fn scan(&self, id: u64, specimen: usize) -> Result<Arc<Scan>> {
+        let set = self.set(id)?;
+        let kept = || self.scans.lock().unwrap_or_else(PoisonError::into_inner);
+        let is = |s: &(u64, usize, Arc<Scan>)| (s.0, s.1) == (id, specimen);
+        let known = kept().iter().find(|s| is(s)).map(|s| s.2.clone());
+        let scan = match known {
+            Some(scan) => scan,
+            None => {
+                let model = entry(&set, specimen)?.model.as_ref();
+                let mesh = model.ok_or("no such model")?.mesh()?;
+                Arc::new(Scan::new(mesh)?)
             }
-            out.extend(h.to_le_bytes());
-        }
-        for i in indices {
-            out.extend(i.to_le_bytes());
-        }
-        Ok(out)
-    }
-
-    /// Where a ray meets a scan. The ray is given for the mesh as [`Api::mesh`] sends it,
-    /// the answer is in the units of the scan.
-    pub fn pick(&self, scan: usize, origin: [f64; 3], direction: [f64; 3]) -> Option<[f64; 3]> {
-        let scan = self.scans.get(scan)?;
-        let origin = [0, 1, 2].map(|k| origin[k] * scan.radius + scan.centre[k]);
-        let direction = direction.map(|v| v * scan.radius);
-        scan.mesh.pick(origin, direction).map(|h| h.point)
+        };
+        let mut kept = kept();
+        kept.retain(|s| !is(s));
+        kept.insert(0, (id, specimen, scan.clone()));
+        kept.truncate(MODELS);
+        Ok(scan)
     }
 }
 
-impl Scan {
-    fn new(name: String, mesh: Mesh, landmarks: Vec<[f64; 3]>) -> Result<Self> {
-        let (centre, radius) = bounds(&mesh);
-        let far = centre.iter().fold(0.0_f64, |far, v| far.max(v.abs()));
-        // Smaller than that is what rounding leaves of one place.
-        if !(radius.is_finite() && radius > 1e-12 * far) {
-            return Err("모델의 크기가 없거나 너무 큽니다.".into());
-        }
-        Ok(Self {
-            name,
-            mesh,
-            centre,
-            radius,
-            landmarks,
-        })
-    }
+fn entry(set: &Set, specimen: usize) -> Result<&Entry> {
+    Ok(set.entries.get(specimen).ok_or("no such specimen")?)
 }
 
-/// Centre and radius of what is seen: some files also hold vertices that no face uses.
-fn bounds(mesh: &Mesh) -> ([f64; 3], f64) {
-    let used = || {
-        let corners = mesh.triangles().as_flattened().iter();
-        corners.map(|i| mesh.vertices()[*i as usize])
+/// A closed curve drawn from its harmonics, which do not hold its position.
+fn outline(trace: &[[f64; 2]], harmonics: usize) -> modan3_core::Result<Vec<[f64; 2]>> {
+    let trace = points(trace);
+    let middle = resample(&trace, 720, true)?.centroid();
+    let drawn = Efa::from_outline(&trace, harmonics)?.outline(360)?;
+    let moved = drawn.iter().map(|p| [p[0] + middle[0], p[1] + middle[1]]);
+    Ok(moved.collect())
+}
+
+/// Where the landmarks that are missing on a picture belong.
+fn expected(set: &Set, entry: &Entry) -> Vec<Option<[f32; 2]>> {
+    let missing = |i: usize| entry.landmarks[i].at().is_none();
+    let all = 0..entry.landmarks.len();
+    let there = || {
+        let study = set.study.as_ref().ok()?;
+        if !all.clone().any(missing) {
+            return None;
+        }
+        // If nobody has said which landmarks there are, they are not part of the shapes.
+        let mut placed: Vec<Option<[f64; 2]>> = (entry.landmarks.iter().take(set.landmarks.len()))
+            .map(|m| m.at().map(|[x, y, _]| [x, y]))
+            .collect();
+        let open = set.curves.iter().zip(&entry.traces);
+        for (curve, trace) in open.filter(|(curve, _)| !curve.closed) {
+            match resample(&points(trace), curve.count, false) {
+                Ok(semi) => placed.extend(pairs(&semi).into_iter().map(Some)),
+                Err(_) => placed.extend(vec![None; curve.count]),
+            }
+        }
+        study.expected(&placed)
     };
-    let end = |k: usize, pick: fn(f64, f64) -> f64| used().map(|v| v[k]).reduce(pick);
-    let centre = [0, 1, 2].map(|k| {
-        let (low, high) = (end(k, f64::min), end(k, f64::max));
-        low.zip(high).map_or(f64::NAN, |(a, b)| (a + b) / 2.0)
-    });
-    let from_centre = |v: [f64; 3]| (0..3).map(|k| (v[k] - centre[k]).powi(2)).sum::<f64>();
-    (centre, used().map(from_centre).fold(0.0, f64::max).sqrt())
-}
-
-fn read_mesh(path: &str) -> Result<Mesh> {
-    let bytes = std::fs::read(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => "파일이 없습니다.".to_owned(),
-        std::io::ErrorKind::PermissionDenied => "읽을 권한이 없습니다.".to_owned(),
-        _ => format!("읽을 수 없습니다. ({e})"),
-    })?;
-    Mesh::from_obj(&String::from_utf8_lossy(&bytes)).map_err(|e| match &e {
-        Error::Parse { line, .. } => format!("{line}번째 줄이 OBJ 형식에 맞지 않습니다."),
-        Error::Invalid(why) if why.contains("no faces") => "면이 없습니다.".to_owned(),
-        Error::Invalid(why) if why.contains("vertex") => {
-            "없는 꼭짓점을 쓰는 면이 있습니다.".to_owned()
-        }
-        Error::Invalid(why) if why.contains("finite") => "숫자가 아닌 좌표가 있습니다.".to_owned(),
-        _ => format!("3D 모델로 쓸 수 없습니다. ({e})"),
+    let there = there().unwrap_or_default();
+    all.map(|i| {
+        let at = there.get(i).filter(|_| missing(i))?;
+        Some(at.map(|v| v as f32))
     })
+    .collect()
 }
 
-fn file_name(path: &str) -> String {
-    let name = std::path::Path::new(path).file_name();
-    name.map_or(path.into(), |n| n.to_string_lossy().into_owned())
-}
-
-/// How far each vertex lies below its neighbours, in edge lengths: furrows are shaded
-/// darker, as light from all sides would leave them.
-fn hollows(mesh: &Mesh, normals: &[[f64; 3]]) -> Vec<f32> {
-    let vertices = mesh.vertices();
-    let edges = || {
-        let sides = |t: &[u32; 3]| [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]];
-        mesh.triangles()
-            .iter()
-            .flat_map(sides)
-            .map(|e| e.map(|i| i as usize))
-    };
-    let mut count = vec![1e-9_f64; vertices.len()];
-    let mut depth = vec![0.0; vertices.len()];
-    for [a, b] in edges() {
-        let step = [0, 1, 2].map(|k| vertices[b][k] - vertices[a][k]);
-        let length = step.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-12);
-        let up = |n: [f64; 3]| (0..3).map(|k| n[k] * step[k]).sum::<f64>() / length;
-        depth[a] += up(normals[a]);
-        depth[b] -= up(normals[b]);
-        count[a] += 1.0;
-        count[b] += 1.0;
-    }
-    for (d, n) in depth.iter_mut().zip(&count) {
-        *d /= n;
-    }
-    // A scan is rough at the scale of its triangles.
-    for _ in 0..3 {
-        let mut sum = depth.clone();
-        for [a, b] in edges() {
-            sum[a] += depth[b];
-            sum[b] += depth[a];
-        }
-        for ((d, s), n) in depth.iter_mut().zip(sum).zip(&count) {
-            *d = s / (1.0 + n);
-        }
-    }
-    depth.into_iter().map(|d| d as f32).collect()
-}
-
-/// Around everything that is drawn on a photograph, with a little room.
-fn frame(form: &Form) -> [f64; 2] {
-    let all = [form.landmarks(PICTURE), form.outline(PICTURE)].concat();
-    [0, 1].map(|k| {
-        let middle = PICTURE[k] as f64 / 2.0;
-        let reach = all.iter().map(|p| (p[k] - middle).abs());
-        (2.16 * reach.fold(0.0, f64::max)).min(PICTURE[k] as f64)
-    })
-}
-
-/// Centroid size. One point has none.
-fn size(landmarks: &[Vec<f64>]) -> Option<f64> {
-    if landmarks.len() < 2 {
-        return None;
-    }
-    let dimension = landmarks.first()?.len();
-    let all = Points::new(dimension, landmarks.concat()).ok()?;
-    Some(all.centroid_size())
+/// From where a specimen in space looks like the mean: right, up and to the viewer.
+fn view(study: &Study, entry: &Entry) -> Option<[[f64; 3]; 3]> {
+    let [right, down, away] = study.turn(&entry.landmarks)?;
+    let back = |v: [f64; 3]| v.map(|c| -c);
+    Some([right, back(down), back(away)])
 }
 
 fn pairs(points: &Points) -> Vec<[f64; 2]> {
     points.iter().map(|p| [p[0], p[1]]).collect()
 }
 
+/// Enough for a drawing, and written with fewer digits.
 fn short(points: &[[f64; 2]]) -> Vec<[f32; 2]> {
-    points.iter().map(|p| p.map(|v| rounded(v, 1e4))).collect()
-}
-
-/// Numbers for a drawing are written with few digits.
-fn rounded(v: f64, steps: f64) -> f32 {
-    ((v * steps).round() / steps) as f32
+    points.iter().map(|p| p.map(|v| v as f32)).collect()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn draft(api: &Api, photo: usize) -> Draft {
-        let e = &api.study.entries[photo];
-        Draft {
-            landmarks: e.landmarks.iter().map(|p| p.map(|p| p.to_vec())).collect(),
-            traces: [&e.traces[..], &[e.form.outline(PICTURE)]].concat(),
-            counts: CURVES.map(|c| c.1).to_vec(),
-            harmonics: 8,
-            grid: true,
-        }
-    }
-
-    #[test]
-    fn curves_size_and_grid_follow_a_draft() {
-        let api = Api::open(None).unwrap();
-        let mut moved = draft(&api, 0);
-        let before = api.derive(draft(&api, 0)).unwrap();
-        assert_eq!(before.size, api.study.entries[0].centroid_size());
-        let counts: Vec<usize> = before.semi.iter().map(Vec::len).collect();
-        assert_eq!(counts, CURVES.map(|c| c.1));
-        assert_eq!(before.outline.len(), 360);
-        // As much larger as smaller: what the picture adds in size is not shown as growth.
-        let area = before.grid.unwrap().area;
-        let mean = area.iter().sum::<f32>() / area.len() as f32;
-        assert!((mean - 1.0).abs() < 0.1, "{mean}");
-
-        moved.counts = vec![5, 5];
-        moved.landmarks[3] = None;
-        let after = api.derive(moved).unwrap();
-        assert_eq!(after.semi[0].len(), 5);
-        assert!(after.size.is_none() && after.grid.is_none());
-        // Its true place is not far.
-        let [x, y] = after.expected[3].unwrap().map(f64::from);
-        let truth = api.study.entries[0].landmarks[3].unwrap();
-        assert!((x - truth[0]).hypot(y - truth[1]) < 30.0);
-        assert_eq!(after.expected.iter().flatten().count(), 1);
-    }
-
-    #[test]
-    fn the_outline_from_many_harmonics_lies_on_the_trace() {
-        let api = Api::open(None).unwrap();
-        let mut fine = draft(&api, 0);
-        fine.harmonics = 40;
-        let trace = pairs(&resample(&points(&fine.traces[2]), 720, true).unwrap());
-        for p in api.derive(fine).unwrap().outline {
-            let gap = |q: &[f64; 2]| (q[0] - f64::from(p[0])).hypot(q[1] - f64::from(p[1]));
-            assert!(trace.iter().map(gap).fold(f64::INFINITY, f64::min) < 8.0);
-        }
-    }
-
-    #[test]
-    fn a_ray_from_the_front_meets_the_scan_in_its_own_units() {
-        let api = Api::open(None).unwrap();
-        let at = api.pick(0, [0.0, 0.0, 5.0], [0.0, 0.0, -1.0]).unwrap();
-        let scan = &api.scans[0];
-        assert!((at[0] - scan.centre[0]).abs() < 1e-9 && at[2] > 0.0);
-        assert!(api.pick(0, [3.0, 0.0, 5.0], [0.0, 0.0, -1.0]).is_none());
-        assert!(api.pick(99, [0.0; 3], [1.0; 3]).is_none());
-    }
-
-    #[test]
-    fn the_frame_holds_the_whole_specimen() {
-        let api = Api::open(None).unwrap();
-        for (i, photo) in api.overview().photos.iter().enumerate() {
-            let [w, h] = photo.frame;
-            let factor = (80.0 / w).min(90.0 / h);
-            let bytes = api.picture(i, factor, [80, 90], true).unwrap();
-            assert_eq!(bytes.len(), 4 * 80 * 90);
-            let opaque = |x: usize, y: usize| bytes[4 * (80 * y + x) + 3] > 0;
-            assert!(opaque(40, 45), "{i}");
-            assert!((0..80).all(|x| !opaque(x, 0) && !opaque(x, 89)), "{i}");
-            assert!((0..90).all(|y| !opaque(0, y) && !opaque(79, y)), "{i}");
-        }
-        assert!(api.picture(60, 0.1, [80, 90], false).is_err());
-        assert!(api.picture(0, 0.1, [8000, 90], false).is_err());
-    }
-
-    #[test]
-    fn a_file_that_cannot_be_read_gives_a_notice() {
-        let api = Api::open(Some("somewhere/missing.obj")).unwrap();
-        let notice = api.notice.unwrap();
-        assert!(
-            !api.file && notice.starts_with("missing.obj 파일을"),
-            "{notice}"
-        );
-    }
-
-    #[test]
-    fn a_model_without_a_size_is_refused_and_stray_vertices_do_not_count() {
-        let scan = |scale: f64, stray: &str| {
-            let v = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]]
-                .map(|v| v.map(|c| (f64::from(c) * scale).to_string()).join(" "));
-            let text = format!("v {}\n{stray}f 1 2 3\nf 1 2 4\n", v.join("\nv "));
-            Scan::new(String::new(), Mesh::from_obj(&text).unwrap(), Vec::new())
-        };
-        let plain = scan(1.0, "\n").ok().unwrap();
-        let stray = scan(1.0, "v 5000 5000 5000\n").ok().unwrap();
-        assert_eq!((plain.centre, plain.radius), (stray.centre, stray.radius));
-        assert!(scan(1e-9, "\n").is_ok() && scan(1e9, "\n").is_ok());
-        assert!(scan(0.0, "\n").is_err() && scan(1e200, "\n").is_err());
-    }
-}
+mod tests;

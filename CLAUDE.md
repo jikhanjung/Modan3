@@ -16,7 +16,9 @@ Layout:
 - `crates/modan3/`: the desktop binary. Today it only answers `--version`.
 - `prototypes/`: egui and Tauri side by side until one hits a wall (devlog P01 §0). Separate
   workspaces, so their dependencies and Rust version do not touch the main one. Logic goes in core.
-  `prototypes/demo` makes the invented specimens that both show.
+  `prototypes/study` holds what both show, without a GUI, and imports Modan2 libraries for them;
+  `prototypes/demo` makes the invented specimens. Real libraries of users are private and this
+  repository is public: nothing of them in code, tests, documents or commit messages.
 - `docs/design.md`: how screens look and behave. Follow it when changing the GUI.
 - `devlog/`, `docs/`, `TODOs.md`, `CHANGELOG.md`.
 
@@ -56,9 +58,9 @@ to Rust here, and what is deliberately not done, is in `docs/desktop-adoption.md
 ## Push and release
 
 The user pushes and releases, or asks a session to. To release: bump the version, run
-`cargo update -p modan3-core` in `prototypes/egui` and `prototypes/tauri` (their lockfiles record
-it), move the CHANGELOG `[Unreleased]` notes into its section, push a `release/<version>` branch
-(`.github/workflows/release.yml` builds and starts everything without publishing), then push the
-annotated tag `v<version>`, which publishes; a version with `-` becomes a pre-release. For now it
-ships the two GUI prototypes (`prototypes/package.sh`). Installers (Windows, macOS, AppImage) come
-with the GUI.
+`cargo update -p modan3-core` in each folder of `prototypes` that has a `Cargo.lock` (it records the
+version; a test checks them), move the CHANGELOG `[Unreleased]` notes into its
+section, push a `release/<version>` branch (`.github/workflows/release.yml` builds and starts
+everything without publishing), then push the annotated tag `v<version>`, which publishes; a
+version with `-` becomes a pre-release. For now it ships the two GUI prototypes
+(`prototypes/package.sh`). Installers (Windows, macOS, AppImage) come with the GUI.

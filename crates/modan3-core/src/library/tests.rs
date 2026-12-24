@@ -606,7 +606,7 @@ fn an_import_waits_for_a_busy_library() {
     library.db.busy_timeout(Duration::from_millis(10)).unwrap();
     let mut waited = 0;
     let report = library.import_modan2(&database, None, |done, total| {
-        if done == total {
+        if total > 0 && done == total {
             waited += 1;
             let sql = match waited {
                 1 => "BEGIN IMMEDIATE",
@@ -617,7 +617,8 @@ fn an_import_waits_for_a_busy_library() {
         }
         ControlFlow::Continue(())
     });
-    assert_eq!((report.unwrap().attachments, waited), (3, 4));
+    // Then it goes on, and asks before each dataset and at the end.
+    assert_eq!((report.unwrap().attachments, waited), (3, 4 + 3));
     for file in library
         .db
         .prepare("SELECT id FROM specimen")

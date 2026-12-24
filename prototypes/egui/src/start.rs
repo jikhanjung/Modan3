@@ -7,10 +7,11 @@ use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
-use eframe::wgpu::{Adapter, Backends, DeviceType, Surface};
+use eframe::wgpu::{Adapter, Backends, DeviceDescriptor, DeviceType, MemoryHints, Surface};
 
 /// One way to draw.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,6 +54,12 @@ fn setup(graphics: Graphics) -> WgpuConfiguration {
     if !graphics.software {
         new.native_adapter_selector = Some(Arc::new(best_card));
     }
+    // Large photographs come and go, and the large blocks wgpu prefers would be kept for them.
+    let usual = new.device_descriptor.clone();
+    new.device_descriptor = Arc::new(move |adapter| DeviceDescriptor {
+        memory_hints: MemoryHints::MemoryUsage,
+        ..usual(adapter)
+    });
     WgpuConfiguration {
         wgpu_setup: WgpuSetup::CreateNew(new),
         ..Default::default()
@@ -137,12 +144,24 @@ fn explain(problems: &str, opened: bool) -> String {
 /// What the last panic said.
 static PANIC: Mutex<String> = Mutex::new(String::new());
 
+/// Whether a file dialog could not be shown. It looks like one that was closed: on Linux, where a
+/// dialog needs a desktop portal or zenity, rfd says why only in the log.
+static DIALOG_FAILED: AtomicBool = AtomicBool::new(false);
+
+pub fn forget_dialog_error() {
+    DIALOG_FAILED.store(false, Ordering::Relaxed);
+}
+
+pub fn dialog_failed() -> bool {
+    DIALOG_FAILED.load(Ordering::Relaxed)
+}
+
 fn log_file() -> PathBuf {
     std::env::temp_dir().join("modan3-egui.log")
 }
 
 /// A driver that crashes ends the program at once. What has been written until then stays.
-struct Log(File);
+struct Log(Option<File>);
 
 impl log::Log for Log {
     fn enabled(&self, about: &log::Metadata) -> bool {
@@ -160,13 +179,20 @@ impl log::Log for Log {
         if !self.enabled(record.metadata()) {
             return;
         }
+        if record.target().starts_with("rfd") {
+            // Its warning says that it tries zenity instead of the portal: then that counts.
+            DIALOG_FAILED.store(record.level() == log::Level::Error, Ordering::Relaxed);
+        }
+        let Some(mut file) = self.0.as_ref() else {
+            return;
+        };
         let line = format!(
             "{} {}: {}\n",
             record.level(),
             record.target(),
             record.args()
         );
-        let _ = (&self.0).write_all(line.as_bytes());
+        let _ = file.write_all(line.as_bytes());
     }
 
     fn flush(&self) {}
@@ -176,9 +202,8 @@ fn start_log() {
     // Without the log the program works as well. The one before stays: a second try must not wipe
     // out what the first one left.
     let _ = std::fs::rename(log_file(), log_file().with_extension("old.log"));
-    if let Ok(file) = File::create(log_file())
-        && log::set_boxed_logger(Box::new(Log(file))).is_ok()
-    {
+    let file = File::create(log_file()).ok();
+    if log::set_boxed_logger(Box::new(Log(file))).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
     }
     log::info!(
@@ -211,6 +236,29 @@ mod tests {
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0].backends, Backends::VULKAN);
         assert_eq!(attempts(None, false).len(), 1);
+    }
+
+    #[test]
+    fn a_file_dialog_failed_only_if_the_one_in_its_place_did_too() {
+        use log::Level::{Error, Warn};
+        let says = |level, words: &str| {
+            log::Log::log(
+                &Log(None),
+                &log::Record::builder()
+                    .level(level)
+                    .target("rfd::backend")
+                    .args(format_args!("{words}"))
+                    .build(),
+            );
+        };
+        forget_dialog_error();
+        says(Error, "Failed to connect to session bus");
+        assert!(dialog_failed());
+        says(Warn, "Using zenity fallback");
+        assert!(!dialog_failed());
+        says(Error, "Failed to pick file with zenity");
+        assert!(dialog_failed());
+        forget_dialog_error();
     }
 
     #[test]

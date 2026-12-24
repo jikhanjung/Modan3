@@ -1,35 +1,39 @@
 // The canvas of the landmark screen and its loupe: what lies where, and how it is drawn.
 
-import { $, code, current, data, derive } from "./state.js";
-import { DARK, LIGHT, casedCurve, casedWires, context, curve, disc, dot, gap, grid, halo, line, numbers, paint, wires } from "./draw.js";
-import { filling, lay, photograph, thumbnail } from "./pictures.js";
-import { Camera, behind, failed, multiply, paintMesh, ready, turn } from "./surface.js";
+import { $, code, current, derive, placed } from "./state.js";
+import { DARK, LIGHT, around, casedCurve, casedWires, context, curve, disc, dot, dots, gap, halo, line, numbers, paint, wires } from "./draw.js";
+import { detail, lay, photograph, thumbnail } from "./pictures.js";
+import { Camera, ball, behind, multiply, normal, paintMesh, ready, turn, usable } from "./surface.js";
 
 export const PAGE = $("#landmarks");
 export const CANVAS = $("#plate");
 const LOUPE = $("#loupe");
-/** The closed outline comes after the open curves. */
-export const OUTLINE = 2;
 
 /** What the user works with: the tool, the chosen landmark, or with the curve tool a point of
  *  a curve; what the pointer holds, where it is over the canvas and over which landmark. */
 export const hand = { tool: "landmark", landmark: 0, curve: 0, point: 0, held: null, pointer: null, over: null };
 export const show = { numbers: true, wire: true, curves: true };
-/** The photograph on the canvas: pixels of the screen per pixel, and its corner. */
-export const flat = { zoom: 1, at: [0, 0], fitted: true };
+/** The picture on the canvas: pixels of the screen per unit, its corner, the zoom at which the
+ *  specimen fits, and whether it is to be fitted into the canvas, of which size it was then. */
+export const flat = { zoom: 1, at: [0, 0], whole: 1, fitted: true, size: "" };
 export const solid = { rotation: turn(0, 0), zoom: 1, pan: [0, 0], four: false };
 /** The front, two sides and a slanted view, turned together. */
 const SIDES = [turn(0, 0), turn(-Math.PI / 2, 0), turn(0, -Math.PI / 2), turn(-0.6, -0.8)];
 const BETWEEN = 2;
 
-export const is3d = () => current().scan !== undefined;
+export const is3d = () => current().set.solid;
+/** Without a model there is no surface to put a landmark on. */
+export const canPlace = (s) => !s.set.solid || s.model;
+export const isClosed = (s, c) => s.set.curves[c].closed;
 const isOpen = (s, i) => !s.landmarks[i] && !s.absent[i];
 
 /** The landmark that a click will place: the chosen one if it is missing, or the first
- *  missing one, or in a file from outside one more. None while an absent one is chosen. */
+ *  missing one, or in a set without a list of them one more. None while an absent one is
+ *  chosen. */
 export function target() {
   const s = current();
-  if (s.set === "file") return s.landmarks.length;
+  if (!canPlace(s)) return null;
+  if (s.set.free) return s.landmarks.length;
   if (s.absent[hand.landmark]) return null;
   if (isOpen(s, hand.landmark)) return hand.landmark;
   const first = s.landmarks.findIndex((_, i) => isOpen(s, i));
@@ -38,38 +42,60 @@ export function target() {
 
 // Where things are on the canvas -----------------------------------------------------
 
-function fit() {
-  const [w, h] = [CANVAS.clientWidth, CANVAS.clientHeight];
-  // Leaves room for the numbers around the specimen.
-  flat.zoom = Math.min(2, filling(current().photo, w - 24, h - 24));
-  flat.at = [w, h].map((size, k) => (size - data.picture[k] * flat.zoom) / 2);
+/** Shows the chosen specimen as a whole from the next painting on. */
+export function fitAgain() {
+  flat.fitted = true;
+  flat.size = "";
 }
+/** Shows the specimen, or everything while many of its landmarks are still to be found. Only
+ *  once for a canvas of one size: a change must not move the picture below the pointer. */
+function fit() {
+  const s = current();
+  const [w, h] = [CANVAS.clientWidth, CANVAS.clientHeight];
+  if (flat.size === `${w} ${h}`) return;
+  flat.size = `${w} ${h}`;
+  const found = 4 * placed(s) >= 3 * s.landmarks.length && s.frame;
+  // With those that lie beside their picture.
+  const [low, high] = found ? around([...s.frame, ...s.landmarks, ...s.traces.flat()], 0) : s.extent;
+  // A picture is not blurred by more than twice, unless it is a very small one.
+  const most = s.picture ? Math.max(2, 600 / Math.max(...s.picture)) : Infinity;
+  // Leaves room for the numbers around the specimen.
+  flat.zoom = flat.whole = Math.min(most, (w - 40) / (1.04 * (high[0] - low[0])), (h - 40) / (1.04 * (high[1] - low[1])));
+  flat.at = [w, h].map((size, k) => size / 2 - ((low[k] + high[k]) / 2) * flat.zoom);
+}
+/** Of a picture in its own pixels, otherwise of how it fits. */
+export const percent = () => 100 * (is3d() ? solid.zoom : current().picture ? flat.zoom : flat.zoom / flat.whole);
 export const onScreen = ([x, y]) => [flat.at[0] + x * flat.zoom, flat.at[1] + y * flat.zoom];
 export const onPicture = (x, y) => [(x - flat.at[0]) / flat.zoom, (y - flat.at[1]) / flat.zoom];
 
-/** A landmark of a scan where the mesh is drawn: centred, with the radius 1. */
-export const normal = (s, p) => p.map((v, k) => (v - s.centre[k]) / s.radius);
-
-/** The views of a scan: their places on the canvas and their cameras. */
+/** The views of a specimen in space: their places on the canvas and their cameras. */
 export function frames() {
+  const s = current();
   const n = solid.four ? 2 : 1;
   const w = (CANVAS.clientWidth - BETWEEN * (n - 1)) / n;
   const h = (CANVAS.clientHeight - BETWEEN * (n - 1)) / n;
   // Leaves room for the numbers here too.
   const scale = Math.max(20, Math.min(w, h) / 2 - 28) * solid.zoom;
+  const rotation = s.view ? multiply(solid.rotation, s.view) : solid.rotation;
   return Array.from({ length: n * n }, (_, i) => ({
     x: (i % n) * (w + BETWEEN),
     y: Math.floor(i / n) * (h + BETWEEN),
     side: SIDES[i],
-    camera: new Camera(multiply(SIDES[i], solid.rotation), scale, w, h, solid.pan),
+    camera: new Camera(multiply(SIDES[i], rotation), scale, w, h, solid.pan),
   }));
 }
 export const frameAt = (x, y) =>
   frames().find((f) => x < f.x + f.camera.width + BETWEEN && y < f.y + f.camera.height + BETWEEN) ?? frames()[0];
-/** Where a landmark of a scan is on the canvas in one of the views. */
+/** Where a landmark in space is on the canvas in one of the views. */
 export function inFrame(f, s, p) {
   const [x, y] = f.camera.project(normal(s, p));
   return [f.x + x, f.y + y];
+}
+/** Moves a landmark in the plane of a view to a place on the canvas. */
+export function inPlane(f, s, p, [x, y]) {
+  const { centre, radius } = ball(s);
+  const depth = f.camera.project(normal(s, p))[2];
+  return f.camera.place(x - f.x, y - f.y, depth).map((v, k) => centre[k] + radius * v);
 }
 
 /** Which landmarks of each view are hidden; kept while a very large mesh is turned. */
@@ -93,7 +119,7 @@ export function under(x, y) {
     });
   } else if (hand.tool === "curve") {
     s.traces.forEach((trace, c) => {
-      if (c !== OUTLINE || c === hand.curve) trace.forEach((p, i) => consider(onScreen(p), { curve: c, point: i }));
+      if (!isClosed(s, c) || c === hand.curve) trace.forEach((p, i) => consider(onScreen(p), { curve: c, point: i }));
     });
   } else {
     s.landmarks.forEach((p, i) => consider(p && onScreen(p), { landmark: i }));
@@ -111,51 +137,60 @@ let waiting = 0;
 export function draw() {
   waiting ||= requestAnimationFrame(() => {
     waiting = 0;
-    if (!PAGE.hidden) paintAll();
+    if (!PAGE.hidden && current()) paintAll();
   });
 }
 
 function paintAll() {
   const s = current();
   const g = context(CANVAS);
+  derive(s);
   if (is3d()) {
     // Without WebGL there are still the landmarks.
-    if (!ready(s.scan) && !failed(s.scan)) return painted("모델을 읽는 중입니다");
+    if (s.model && usable() && !ready(s)) return painted("모델을 읽는 중입니다");
+    // Which side is the front is not known yet.
+    if (!s.model && !s.derived) return painted();
     paintSolid(g, s);
   } else {
     if (flat.fitted) fit();
-    derive(s);
     paintFlat(g, s);
   }
   if (!heavy(s) || hand.held.landmark !== undefined) paintLoupe();
   painted();
 }
 
-/** The photograph or, without one, the grid bent to the specimen. */
-function paintGround(g, s, to, zoom) {
-  if (s.photograph) {
-    const picture = photograph(s.photo) ?? thumbnail(s.photo);
-    if (picture) lay(g, picture, to, zoom);
-  } else if (s.derived?.grid) {
-    grid(g, s.derived.grid, to, 1);
-  }
+function say(g, text) {
+  g.font = "400 13px Plex";
+  g.textAlign = "center";
+  g.fillStyle = LIGHT;
+  g.fillText(text, g.w / 2, g.h / 2);
+}
+
+function paintPhotograph(g, s, to) {
+  if (!s.picture) return;
+  const picture = photograph(s) ?? thumbnail(s);
+  if (picture) lay(g, picture, to);
+  else say(g, "불러오는 중");
 }
 
 function paintFlat(g, s) {
-  paintGround(g, s, onScreen, flat.zoom);
+  paintPhotograph(g, s, onScreen);
+  const sharp = s.picture && detail(s, [onPicture(0, 0), onPicture(g.w, g.h)], flat.zoom);
+  if (sharp) lay(g, sharp, onScreen);
   marks(g, s, s.landmarks.map((p) => p && onScreen(p)), onScreen, []);
 }
 
-/** Whether a very large scan is in the hand: then only what is needed is painted. */
-const heavy = (s) => Boolean(hand.held && s.triangles > 400000);
+/** Whether a very large model is in the hand: then only what is needed is painted. */
+const heavy = (s) => Boolean(hand.held && s.model && s.triangles > 400000);
 
 function paintSolid(g, s) {
   const all = frames();
+  const surface = ready(s);
   all.forEach((f, v) => {
     const at = s.landmarks.map((p) => p && f.camera.project(normal(s, p)));
-    if (ready(s.scan)) {
-      paintMesh(g, f.x, f.y, s.scan, f.camera);
-      if (!heavy(s) || !hidden[v]) hidden[v] = behind(s.scan, f.camera, at);
+    if (surface) {
+      paintMesh(g, f.x, f.y, s, f.camera);
+      if (!heavy(s) || !hidden[v]) hidden[v] = behind(s, f.camera, at);
     }
     g.save();
     g.beginPath();
@@ -176,20 +211,21 @@ function paintSolid(g, s) {
  *  takes the curves to the canvas. */
 function marks(g, s, at, to, behindSurface) {
   const curveTool = hand.tool === "curve";
-  // With the outline in hand only its two lines matter.
-  const outline = curveTool && hand.curve === OUTLINE;
+  // With an outline in hand only its two lines matter.
+  const outline = curveTool && isClosed(s, hand.curve);
   if (outline) g.globalAlpha = 0.4;
   const missing = (to && s.derived?.expected.map((p, i) => (p && isOpen(s, i) ? to(p) : null))) || [];
   const lines = [];
-  if (show.wire && s.set !== "file") {
-    casedWires(g, at);
-    lines.push(...wires().map(([a, b]) => [at[a], at[b]]).filter(([a, b]) => a && b));
+  if (show.wire && s.set.edges) {
+    casedWires(g, s.set, at);
+    lines.push(...wires(s.set).map(([a, b]) => [at[a], at[b]]).filter(([a, b]) => a && b));
   }
   if (to && show.curves) {
-    s.traces.slice(0, OUTLINE).forEach((trace, c) => {
+    s.traces.forEach((trace, c) => {
+      if (isClosed(s, c) || !trace.length) return;
       const places = trace.map(to);
       casedCurve(g, places, curveTool && c === hand.curve ? 2.5 : 2);
-      for (const p of s.derived?.semi[c] ?? []) disc(g, to(p), 3, paint["curve-on-mount"], LIGHT);
+      for (const p of s.derived?.curves[c] ?? []) disc(g, to(p), 3, paint["curve-on-mount"], LIGHT);
       lines.push(places);
     });
   }
@@ -197,12 +233,12 @@ function marks(g, s, at, to, behindSurface) {
   // Only what is in hand is emphasized, and with the curve tool that is a point of a curve.
   const chosen = curveTool ? -1 : hand.landmark;
   if (at[chosen]) halo(g, at[chosen], 11);
-  at.forEach((p, i) => {
-    if (!p) return;
-    if (!outline) g.globalAlpha = behindSurface[i] ? 0.4 : 1;
-    dot(g, p);
-  });
-  if (!outline) g.globalAlpha = 1;
+  if (behindSurface.some(Boolean)) {
+    g.globalAlpha = 0.4;
+    at.forEach((p, i) => p && behindSurface[i] && dot(g, p));
+    g.globalAlpha = 1;
+  }
+  dots(g, at.map((p, i) => (behindSurface[i] ? null : p)), 4.5);
 
   const wanted = [];
   const number = (i, p, away) => wanted.push({ text: i === chosen && code(s, i) ? `${i + 1}  ${code(s, i)}` : String(i + 1), at: p, away });
@@ -221,11 +257,10 @@ function marks(g, s, at, to, behindSurface) {
 function paintCurveInHand(g, s, to) {
   const trace = s.traces[hand.curve].map(to);
   let points = trace;
-  if (hand.curve === OUTLINE) {
+  if (isClosed(s, hand.curve)) {
     curve(g, trace, DARK, 3, true);
     curve(g, trace, LIGHT, 1.25, true);
-    const outline = s.derived?.outline ?? [];
-    if (outline.length) casedCurve(g, outline.map(to), 2, true);
+    casedCurve(g, (s.derived?.curves[hand.curve] ?? []).map(to), 2, true);
     const near = (p) => hand.pointer && Math.hypot(p[0] - hand.pointer[0], p[1] - hand.pointer[1]) < 60;
     if (flat.zoom < 2) points = trace.filter(near);
   }
@@ -255,33 +290,36 @@ function paintLoupe() {
   const s = current();
   const g = context(LOUPE);
   const at = focus();
-  if (!at) return;
+  if (!at) return say(g, "고른 랜드마크가 여기에 크게 보입니다");
   const middle = [g.w / 2, g.h / 2];
   const colour = paint[hand.tool === "curve" ? "curve-on-mount" : "landmark-on-mount"];
   let places;
   if (is3d()) {
-    if (!ready(s.scan)) return;
     const times = 4;
     const f = frameAt(...at);
     const { rotation, scale, width, height, pan } = f.camera;
     const from = [at[0] - f.x - width / 2 - pan[0], at[1] - f.y - height / 2 - pan[1]];
     const near = new Camera(rotation, scale * times, g.w, g.h, from.map((v) => -v * times));
-    paintMesh(g, 0, 0, s.scan, near);
     places = s.landmarks.map((p) => p && near.project(normal(s, p)));
+    if (ready(s)) paintMesh(g, 0, 0, s, near);
+    else casedWires(g, s.set, places);
   } else {
     const from = onPicture(...at);
-    const times = Math.max(4, Math.round(2.5 * flat.zoom));
+    // At least four pixels of the screen for one of the picture, unless that is a very large one.
+    const times = s.picture ? Math.max(Math.min(4, 8 * flat.zoom), Math.round(2.5 * flat.zoom)) : 4 * flat.zoom;
     const to = (p) => p.map((v, k) => middle[k] + (v - from[k]) * times);
-    paintGround(g, s, to, times);
-    if (!s.photograph) {
-      casedWires(g, s.landmarks.map((p) => p && to(p)));
-      s.derived?.semi.forEach((c) => casedCurve(g, c.map(to)));
+    paintPhotograph(g, s, to);
+    places = s.landmarks.map((p) => p && to(p));
+    if (!s.picture) {
+      casedWires(g, s.set, places);
+      s.derived?.curves.forEach((c, i) => isClosed(s, i) || casedCurve(g, c.map(to)));
     }
-    places = hand.tool === "curve" ? s.traces[hand.curve].map(to) : s.landmarks.map((p) => p && to(p));
+    if (hand.tool === "curve") places = s.traces[hand.curve].map(to);
   }
   // Everything is open, so that the pixel below stays in sight.
   for (const p of places) {
     if (!p || Math.hypot(p[0] - middle[0], p[1] - middle[1]) < 1.5) continue;
+    if (Math.abs(p[0] - middle[0]) > g.w || Math.abs(p[1] - middle[1]) > g.h) continue;
     disc(g, p, 7, null, LIGHT, 4);
     disc(g, p, 7, null, colour, 2);
   }
@@ -293,14 +331,14 @@ function paintLoupe() {
 }
 
 /** How long the scale bar is on the screen, and what it says: the longest round length that
- *  is not longer than 120 pixels, or in a small window than what the words leave. */
-export function scaleBar() {
+ *  is not longer than `most` pixels. */
+export function scaleBar(most) {
   const s = current();
-  const unit = is3d() ? frames()[0].camera.scale / s.radius : flat.zoom;
-  const most = is3d() && CANVAS.clientWidth < 620 ? 70 : 120;
+  const unit = (is3d() ? frames()[0].camera.scale / ball(s).radius : flat.zoom) / s.scale;
+  const nameless = s.set.unit === "단위 없음";
   const power = 10 ** Math.floor(Math.log10(most / unit));
   const length = [5, 2, 1].map((m) => m * power).find((v) => v * unit <= most) ?? power;
   // As written: 0.05 and not 0.05000000000000001.
   const text = String(Number(length.toPrecision(1)));
-  return { width: length * unit, text: is3d() ? text : `${text} px` };
+  return { width: length * unit, text: nameless ? `${text} (단위 없음)` : `${text} ${s.set.unit}` };
 }
