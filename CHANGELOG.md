@@ -6,6 +6,14 @@ convention: breaking changes bump MINOR.
 
 ## [Unreleased]
 
+## [0.0.1-alpha.2] - 2026-12-24
+
+The second test build for choosing the GUI toolkit, still not an application to work with. The
+archives hold the same three newly designed screens made twice, with egui and with Tauri. If the egui
+one of alpha.1 did not open on your Windows computer, please try this one. `README.txt` in the archive
+says how to start them, what to look at and what to send when a window does not open. The programs
+are not code-signed, so Windows and macOS warn on first start.
+
 ### Added
 
 - Library storage in the core: datasets, definitions of landmarks, curves and variables, specimens,
