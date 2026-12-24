@@ -876,10 +876,17 @@ pub(crate) mod tests {
         assert!(shelf.numbers() == [3, 1] && picture(&last));
         drop(last);
         until(&[3]);
+        // A lock goes right after its copy.
         let locks = || {
             let all = fs::read_dir(shelf.folder()).unwrap().flatten();
             all.filter(|e| e.path().is_file()).count()
         };
+        for _ in 0..500 {
+            if locks() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(locks(), 1);
         // The one that counts stays without anyone.
         drop(third);
