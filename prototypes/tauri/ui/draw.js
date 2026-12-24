@@ -1,6 +1,6 @@
 // Drawing on canvases: colours, group marks, shapes, landmarks and grids.
 
-import { data, icon } from "./state.js";
+import { icon } from "./state.js";
 
 /** The roles of the design as they are in the current theme. */
 export const paint = {};
@@ -16,6 +16,8 @@ export function readColours() {
 export const DARK = "#1f1f1f";
 export const LIGHT = "#ffffff";
 const CASE = "rgba(255, 255, 255, 0.8)";
+/** A wireframe has many lines close together, which must not become white. */
+const FAINT_CASE = "rgba(255, 255, 255, 0.6)";
 
 /** The canvas at its size on screen, cleared, with a context in CSS pixels. */
 export function context(canvas, width = canvas.clientWidth, height = canvas.clientHeight) {
@@ -40,28 +42,43 @@ const MARKS = [
   [[0, T], [1.1 * T, -0.78 * T], [-1.1 * T, -0.78 * T]],
   [[-0.4, -1.1], [0.4, -1.1], [0.4, -0.4], [1.1, -0.4], [1.1, 0.4], [0.4, 0.4], [0.4, 1.1], [-0.4, 1.1], [-0.4, 0.4], [-1.1, 0.4], [-1.1, -0.4], [-0.4, -0.4]],
 ];
+/** Without a number it is the sign of all groups that have none of their own. */
 export function mark(g, group, x, y, r) {
   g.beginPath();
   if (MARKS[group]) {
     MARKS[group].forEach(([u, v]) => g.lineTo(x + r * u, y + r * v));
     g.closePath();
   } else {
-    g.arc(x, y, r, 0, 7);
+    g.arc(x, y, group === null ? 0.8 * r : r, 0, 7);
   }
-  g.fillStyle = paint.groups[group];
+  g.fillStyle = signColour(group);
   g.fill();
 }
+export const signColour = (group) => paint.groups[group] ?? paint.edge;
 /** The same mark for the page. */
 export function markIcon(group) {
   const corners = MARKS[group]?.map(([u, v]) => `${(6 + 4.4 * u).toFixed(2)} ${(6 + 4.4 * v).toFixed(2)}`);
-  const svg = icon(corners ? `M${corners.join("L")}Z` : "M6 1.6a4.4 4.4 0 1 1 0 8.8a4.4 4.4 0 1 1 0-8.8", 12, "mark");
-  svg.style.fill = `var(--g${group})`;
+  const round = group === null ? "M6 2.5a3.5 3.5 0 1 1 0 7a3.5 3.5 0 1 1 0-7" : "M6 1.6a4.4 4.4 0 1 1 0 8.8a4.4 4.4 0 1 1 0-8.8";
+  const svg = icon(corners ? `M${corners.join("L")}Z` : round, 12, "mark");
+  svg.style.fill = `var(${group === null ? "--edge" : `--g${group}`})`;
   return svg;
 }
 
 export function line(g, points, colour, width) {
   g.beginPath();
   points.forEach(([x, y]) => g.lineTo(x, y));
+  g.strokeStyle = colour;
+  g.lineWidth = width;
+  g.stroke();
+}
+
+/** Many lines from one point to another at once. */
+export function lines(g, pairs, colour, width) {
+  g.beginPath();
+  for (const [a, b] of pairs) {
+    g.moveTo(...a);
+    g.lineTo(...b);
+  }
   g.strokeStyle = colour;
   g.lineWidth = width;
   g.stroke();
@@ -82,26 +99,20 @@ export function disc(g, [x, y], r, fill, rim, width = 1.5) {
 }
 
 /** The lines between landmarks, as pairs of landmarks. */
-export const wires = () => data.strokes.slice(0, -data.curves.length);
+export const wires = (set) => set.strokes.slice(0, set.edges);
 /** The curves of a full configuration, as places on the canvas. */
-export const curvesOf = (at) => data.strokes.slice(-data.curves.length).map((stroke) => stroke.map((i) => at[i]));
+export const curvesOf = (set, at) => set.strokes.slice(set.edges).map((stroke) => stroke.map((i) => at[i]));
 
 /** Lines between landmarks; `at` holds a place on the canvas or null for each. */
-function wireframe(g, at, colour, width) {
-  g.beginPath();
-  for (const [a, b] of wires()) {
-    if (!at[a] || !at[b]) continue;
-    g.moveTo(...at[a]);
-    g.lineTo(...at[b]);
-  }
-  g.strokeStyle = colour;
-  g.lineWidth = width;
-  g.stroke();
+function wireframe(g, set, at, colour, width) {
+  const pairs = wires(set).map(([a, b]) => [at[a], at[b]]);
+  lines(g, pairs.filter(([a, b]) => a && b), colour, width);
 }
 
 /** A smooth path through points (Catmull-Rom). */
 function smooth(g, p, closed) {
   const n = p.length;
+  if (!n) return;
   const at = (i) => (closed ? p[(i + n) % n] : p[Math.max(0, Math.min(n - 1, i))]);
   g.moveTo(...p[0]);
   for (let i = 1; i < (closed ? n + 1 : n); i++) {
@@ -118,17 +129,33 @@ export function curve(g, points, colour, width, closed = false) {
   g.stroke();
 }
 
-/** A whole shape: its wireframe and its curves. */
-export function shape(g, at, colour, width, curveColour = colour, curveWidth = width) {
-  wireframe(g, at, colour, width);
-  curvesOf(at).forEach((c) => curve(g, c, curveColour, curveWidth));
+/** How much smaller dots and short lines are if there are so many that they would run together. */
+export const crowded = (n) => Math.max(0.4, Math.min(1, Math.sqrt(60 / n)));
+
+/** A whole shape: its wireframe and its curves, and dots for the landmarks that no line leads to.
+ *  `r` is their radius if there are few. Beside lines they need not be as large to be seen. */
+export function shape(g, set, at, colour, width, r, curveColour = colour, curveWidth = width) {
+  wireframe(g, set, at, colour, width);
+  discs(g, set.loose.map((i) => at[i]), r * crowded((set.edges ? 5 : 1) * set.loose.length), colour);
+  curvesOf(set, at).forEach((c) => curve(g, c, curveColour, curveWidth));
+}
+function discs(g, at, r, colour) {
+  g.beginPath();
+  for (const p of at) {
+    if (!p) continue;
+    g.moveTo(p[0] + r, p[1]);
+    g.arc(p[0], p[1], r, 0, 7);
+  }
+  g.fillStyle = colour;
+  g.fill();
 }
 
 // On `mount` everything has a border of the other brightness, so that it shows on the
 // specimen and beside it.
-export function casedWires(g, at, width = 1.5) {
-  wireframe(g, at, CASE, width + 2);
-  wireframe(g, at, DARK, width);
+export function casedWires(g, set, at, width = 1.5) {
+  if (!set.edges) return;
+  wireframe(g, set, at, FAINT_CASE, width + Math.min(2, 1.5 * width));
+  wireframe(g, set, at, DARK, width);
 }
 export function casedCurve(g, points, width = 2, closed = false) {
   curve(g, points, CASE, width + 2, closed);
@@ -137,6 +164,17 @@ export function casedCurve(g, points, width = 2, closed = false) {
 export function dot(g, at, r = 4.5) {
   disc(g, at, r + 1.5, LIGHT);
   disc(g, at, r, paint["landmark-on-mount"]);
+}
+/** All dots of a specimen. The more there are, the smaller. */
+export function dots(g, at, r) {
+  const n = at.length;
+  if (n <= 60) {
+    for (const p of at) if (p) dot(g, p, r);
+    return;
+  }
+  r *= n > 200 ? 0.5 : 0.7;
+  discs(g, at, r + Math.min(1.5, r / 2), LIGHT);
+  discs(g, at, r, paint["landmark-on-mount"]);
 }
 /** Around what is in hand. */
 export function halo(g, at, r) {
@@ -180,8 +218,55 @@ export function beside([x, y], angle, distance, w, h) {
   return [x + u * far - w / 2, y + v * far - h / 2, x + u * far + w / 2, y + v * far + h / 2];
 }
 /** The distance of a place from a box. */
-export const apart = (box, [x, y]) =>
-  Math.hypot(Math.max(box[0] - x, x - box[2], 0), Math.max(box[1] - y, y - box[3], 0));
+export function apart(box, p) {
+  const x = Math.max(box[0] - p[0], p[0] - box[2], 0);
+  const y = Math.max(box[1] - p[1], p[1] - box[3], 0);
+  // Much faster than `hypot`, and this is asked very often.
+  return Math.sqrt(x * x + y * y);
+}
+
+/** Things on a canvas by where they are, so that those near a place are found at once. */
+class Nearby {
+  constructor() {
+    this.cells = new Map();
+  }
+  /** Puts something in all places that its box touches. */
+  add(thing, [left, top, right, bottom]) {
+    this.each([left, top, right, bottom], (key) => {
+      if (!this.cells.has(key)) this.cells.set(key, []);
+      this.cells.get(key).push(thing);
+    });
+  }
+  /** Whether something near a box passes. */
+  some(box, passes) {
+    let found = false;
+    this.each(box, (key) => (found ||= this.cells.get(key)?.some(passes) ?? false));
+    return found;
+  }
+  near(box) {
+    const all = new Set();
+    this.each(box, (key) => this.cells.get(key)?.forEach((thing) => all.add(thing)));
+    return all;
+  }
+  each([left, top, right, bottom], call) {
+    const cell = (v) => Math.max(-1, Math.min(400, Math.floor(v / 20)));
+    for (let j = cell(top); j <= cell(bottom); j++) for (let i = cell(left); i <= cell(right); i++) call(1000 * j + i);
+  }
+}
+const wider = (box, by) => [box[0] - by, box[1] - by, box[2] + by, box[3] + by];
+
+const STEP = Math.PI / 8;
+const kept = new Map();
+/** The boxes of a number in 16 directions from the middle of its dot. */
+function sides(g, text, distance) {
+  const key = `${distance}|${text}`;
+  if (!kept.has(key)) {
+    if (kept.size > 5000) kept.clear();
+    const w = g.measureText(text).width;
+    kept.set(key, Array.from({ length: 16 }, (_, i) => beside([0, 0], i * STEP, distance, w, 10)));
+  }
+  return kept.get(key);
+}
 
 /** Writes numbers beside dots, each `{ text, at, away }` with `away` its distance from the
  *  middle of the dot. They cover no dot and no other number, and lines only if there is no
@@ -193,25 +278,37 @@ export function numbers(g, wanted, dots, lines) {
   g.textBaseline = "middle";
   const there = dots.filter(Boolean);
   const middle = [0, 1].map((k) => there.reduce((sum, p) => sum + p[k], 0) / (there.length || 1));
-  const pieces = lines.flatMap((l) => l.slice(1).map((p, i) => [l[i], p]));
-  const taken = [];
+  const [places, pieces, taken] = [new Nearby(), new Nearby(), new Nearby()];
+  for (const p of there) places.add(p, [...p, ...p]);
+  for (const l of lines) {
+    for (let i = 1; i < l.length; i++) {
+      const [a, b] = [l[i - 1], l[i]];
+      pieces.add([a, b], [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])]);
+    }
+  }
   for (const { text, at, away } of wanted) {
-    const w = g.measureText(text).width;
-    const others = there.filter((p) => p !== at);
-    const out = Math.atan2(at[1] - middle[1], at[0] - middle[0]);
+    // Beyond the canvas nobody sees it.
+    if (at[0] < -40 || at[1] < -40 || at[0] > g.w + 40 || at[1] > g.h + 40) continue;
+    // Away from the middle there are fewer lines. From there on to both sides.
+    const out = Math.atan2(at[1] - middle[1], at[0] - middle[0]) / STEP;
+    const boxes = [sides(g, text, away), sides(g, text, away + 5)];
     let [best, least] = [null, Infinity];
     for (let i = 0; i < 32; i++) {
-      const angle = ((i % 16) * Math.PI) / 8;
-      const box = beside(at, angle, away + (i < 16 ? 0 : 5), w, 10);
+      const turned = Math.round(out) + (i % 2 ? 1 : -1) * Math.ceil((i % 16) / 2);
+      const unlikely = 1 - Math.cos((turned - out) * STEP) + (i < 16 ? 0 : 1);
+      if (unlikely >= least) continue;
+      const side = boxes[i < 16 ? 0 : 1][(turned + 32) % 16];
+      const box = [side[0] + at[0], side[1] + at[1], side[2] + at[0], side[3] + at[1]];
       if (box[0] < 2 || box[1] < 2 || box[2] > g.w - 2 || box[3] > g.h - 2) continue;
-      if (others.some((p) => apart(box, p) < Math.max(8, apart(box, at) + 2))) continue;
-      if (taken.some((t) => t[0] < box[2] + 4 && t[2] > box[0] - 4 && t[1] < box[3] + 2 && t[3] > box[1] - 2)) continue;
-      // Away from the middle there are fewer lines.
-      const cost = 2 * pieces.filter(([a, b]) => crosses(a, b, box)).length + (1 - Math.cos(angle - out)) + (i < 16 ? 0 : 1);
+      const own = Math.max(8, apart(box, at) + 2);
+      if (places.some(wider(box, own), (p) => p !== at && apart(box, p) < own)) continue;
+      if (taken.some(wider(box, 4), (t) => t[0] < box[2] + 4 && t[2] > box[0] - 4 && t[1] < box[3] + 2 && t[3] > box[1] - 2)) continue;
+      const crossed = [...pieces.near(box)].filter(([a, b]) => crosses(a, b, box)).length;
+      const cost = 2 * crossed + unlikely;
       if (cost < least) [best, least] = [box, cost];
     }
     if (!best) continue;
-    taken.push(best);
+    taken.add(best, best);
     const place = [text, (best[0] + best[2]) / 2, (best[1] + best[3]) / 2 + 0.5];
     g.strokeStyle = "rgba(31, 31, 31, 0.85)";
     g.lineWidth = 3.5;
@@ -266,18 +363,53 @@ export function gridLines(g, { cells: [across, down], nodes }, to, colour, width
   g.stroke();
 }
 
-/** A specimen without a photograph, small: its grid, wireframe, curves and landmarks. */
-export function drawing(g, s, to) {
+// Where a specimen lies in its place --------------------------------------------------------
+
+/** The smallest part with the form of a canvas that holds a region, given as its two corners.
+ *  It keeps to `within` as long as it is not larger than that. */
+export function fitted(g, [low, high], within = null) {
+  const tall = g.h / g.w;
+  const [w, h] = [high[0] - low[0], high[1] - low[1]];
+  const size = h > tall * w ? [h / tall, h] : [w, tall * w];
+  const start = [0, 1].map((k) => {
+    const start = (low[k] + high[k] - size[k]) / 2;
+    if (!within) return start;
+    const [from, to] = [within[0][k], within[1][k]];
+    return size[k] <= to - from ? Math.min(to - size[k], Math.max(from, start)) : (from + to - size[k]) / 2;
+  });
+  return [start, start.map((v, k) => v + size[k])];
+}
+/** Takes places on a part to a canvas that shows this part. */
+export const onto = (g, [low, high]) => (p) => [((p[0] - low[0]) * g.w) / (high[0] - low[0]), ((p[1] - low[1]) * g.h) / (high[1] - low[1])];
+
+/** The box around points, wider by a share of its larger side. */
+export function around(points, margin) {
+  const there = points.filter(Boolean);
+  if (!there.length) return null;
+  const [low, high] = [[...there[0]], [...there[0]]];
+  for (const p of there) {
+    for (const k of [0, 1]) {
+      low[k] = Math.min(low[k], p[k]);
+      high[k] = Math.max(high[k], p[k]);
+    }
+  }
+  // One point still needs some room.
+  const more = margin && (margin * Math.max(high[0] - low[0], high[1] - low[1]) || 1);
+  return [low.map((v) => v - more), high.map((v) => v + more)];
+}
+
+/** A specimen without a picture: its grid, wireframe, curves and landmarks. `at` holds the
+ *  places of the landmarks, and `to` takes the rest to the canvas. */
+export function drawing(g, s, at, to, r = 2) {
   const small = g.w < 50;
   if (s.derived?.grid && !small) grid(g, s.derived.grid, to, 0.6);
-  const at = s.landmarks.map((p) => p && to(p));
-  const curves = s.derived?.semi.map((c) => c.map(to)) ?? [];
+  const curves = s.set.curves.flatMap((c, i) => (c.closed || !s.derived?.curves[i].length ? [] : [s.derived.curves[i].map(to)]));
   if (small) {
-    wireframe(g, at, LIGHT, 0.75);
+    shape(g, { ...s.set, strokes: wires(s.set) }, at, LIGHT, 0.75, 1);
     for (const c of curves) curve(g, c, paint["curve-on-mount"], 1);
     return;
   }
-  casedWires(g, at, 1);
+  casedWires(g, s.set, at, 1);
   for (const c of curves) casedCurve(g, c, 1.5);
-  for (const p of at) if (p) dot(g, p, 2);
+  dots(g, at, r);
 }

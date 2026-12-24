@@ -14,7 +14,8 @@ eframe = "0.38"
 glam = { version = "0.34", features = ["bytemuck"] }
 log = "0.4"
 modan3-core = { path = "../../crates/modan3-core" }
-modan3-demo = { path = "../demo" }
+modan3-study = { path = "../study" }
+pollster = "1"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [lints.rust]

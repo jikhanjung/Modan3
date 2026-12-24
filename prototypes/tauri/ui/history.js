@@ -1,19 +1,22 @@
 // Taking changes back, and doing them again.
 
-import { data, setCounts } from "./state.js";
+import { known, setCounts } from "./state.js";
 
-const past = [];
-const undone = [];
+let past = [];
+let undone = [];
+/** Points are never changed in place, so the lists of them are enough. */
 const copy = (s) => ({
-  landmarks: s.landmarks.map((p) => p && [...p]),
+  landmarks: [...s.landmarks],
   absent: [...s.absent],
-  traces: s.traces.map((t) => t.map((p) => [...p])),
-  harmonics: s.harmonics,
-  counts: [...data.counts],
+  traces: s.traces.map((t) => [...t]),
+  harmonics: [...s.harmonics],
+  counts: [...s.set.counts],
 });
 
 /** Call before a change. Steps of one kind that follow each other within a time become one. */
 export function remember(s, kind = null, within = 1000) {
+  // A set that has been replaced is still shown until the new one is there. Nothing leads back.
+  if (!known(s.set)) return;
   undone.length = 0;
   const last = past[past.length - 1];
   const now = performance.now();
@@ -34,8 +37,13 @@ export function back(again) {
   to.push({ s: last.s, was: copy(last.s) });
   const { counts, ...own } = last.was;
   Object.assign(last.s, own);
-  setCounts(counts);
+  setCounts(last.s.set, counts);
   return last.s;
 }
 export const canUndo = () => past.length > 0;
 export const canRedo = () => undone.length > 0;
+
+/** Forgets the specimens of sets that are not there any more. */
+export function prune() {
+  [past, undone] = [past, undone].map((steps) => steps.filter(({ s }) => known(s.set)));
+}

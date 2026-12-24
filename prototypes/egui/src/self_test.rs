@@ -1,6 +1,7 @@
 //! `--self-test DIR`: goes through the screens, saves what was drawn to DIR and exits with 0
 //! only if everything was there. The release workflow runs it on the packaged programs.
-//! `--shot FILE` saves a single screen.
+//! `--shot FILE` saves a single screen. With a library both first import it into a folder of their
+//! own, and the self-test looks at it too.
 
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -11,7 +12,9 @@ use std::time::Duration;
 use eframe::egui::{Color32, ColorImage, Context, FontId, Pos2, Rect};
 
 use crate::App;
-use crate::state::{PHOTOS, SCANS, Screen};
+use modan3_study::Set;
+
+use crate::state::{Marks as _, Screen};
 use crate::theme::{self, Theme};
 
 /// Frames without anything still being made before a screen is looked at.
@@ -23,23 +26,57 @@ pub struct Job {
     /// Name and file of each screen still to come, the next one at the end.
     screens: Vec<(String, PathBuf)>,
     check: bool,
+    /// The set to look at, unless the screen has its own.
+    set: Option<usize>,
     calm: u32,
     shot: Shot,
 }
 
+/// Where a library that is only looked at for a test or a picture is imported to.
+pub fn folder() -> PathBuf {
+    std::env::temp_dir().join(format!("modan3-egui-{}", std::process::id()))
+}
+
+/// Removes that again.
+pub fn clean() {
+    let folder = folder();
+    for _ in 0..20 {
+        // On Windows a file that is just being read cannot be removed.
+        if !folder.exists() || std::fs::remove_dir_all(&folder).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 impl Job {
-    pub fn all(dir: PathBuf) -> Self {
-        let names = ["library", "table", "landmarks", "3d", "space"];
+    /// `library` says whether there is an imported one to look at.
+    pub fn all(dir: PathBuf, library: bool) -> Self {
+        let mut names = vec!["library", "table", "landmarks", "3d", "space"];
+        if library {
+            names.extend([
+                "imported-library",
+                "imported-landmarks",
+                "imported-space",
+                "imported-3d",
+            ]);
+        }
         let screens = names.iter().rev();
         let file = |n: &str| dir.join(format!("egui-{n}.ppm"));
-        Self::new(screens.map(|n| ((*n).to_owned(), file(n))).collect(), true)
+        let screens = screens.map(|n| ((*n).to_owned(), file(n))).collect();
+        Self::new(screens, None, true)
     }
 
-    pub fn shot(screen: String, file: PathBuf) -> Self {
-        Self::new(vec![(screen, file)], false)
+    pub fn shot(screen: String, set: Option<usize>, file: PathBuf) -> Self {
+        Self::new(vec![(screen, file)], set, false)
     }
 
-    fn new(screens: Vec<(String, PathBuf)>, check: bool) -> Self {
+    /// Whether the library that was imported last may be in the picture.
+    pub fn shows_shelf(&self) -> bool {
+        !self.check && std::env::var_os("MODAN3_PROTOTYPE_DATA").is_some()
+    }
+
+    fn new(screens: Vec<(String, PathBuf)>, set: Option<usize>, check: bool) -> Self {
         // A window that never gets a frame would otherwise wait for ever.
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(90));
@@ -48,6 +85,7 @@ impl Job {
         Self {
             screens,
             check,
+            set,
             calm: 0,
             shot: Shot::default(),
         }
@@ -59,8 +97,16 @@ impl Job {
         let Some((name, file)) = self.screens.last() else {
             return;
         };
-        if self.calm == 0 {
-            open(app, name);
+        if app.import.running() {
+            return;
+        }
+        if let Some(why) = app.import.problem() {
+            finish(Err(why.to_owned()));
+        }
+        if self.calm == 0
+            && let Err(e) = open(app, name, self.set)
+        {
+            finish(Err(format!("{name}: {e}")));
         }
         self.calm += 1;
         if self.calm < SETTLE && app.pictures.waiting() > 0 {
@@ -101,36 +147,56 @@ impl Job {
     }
 }
 
-fn open(app: &mut App, screen: &str) {
+fn open(app: &mut App, screen: &str, set: Option<usize>) -> Result<(), String> {
     // SCREEN:N shows the specimen N, counted from 0.
     let (screen, specimen) = match screen.split_once(':') {
         Some((screen, n)) => (screen, n.parse().ok()),
         None => (screen, None),
     };
+    let (screen, imported) = match screen.strip_prefix("imported-") {
+        Some(screen) => (screen, true),
+        None => (screen, false),
+    };
     let state = &mut app.state;
-    state.choose_set(if screen.starts_with("3d") {
-        SCANS
-    } else {
-        PHOTOS
+    let solid = screen.starts_with("3d");
+    let wanted = |set: &Set| !set.entries.is_empty() && set.solid() == solid;
+    let own = state.imported();
+    let place = match set {
+        Some(set) => Some(set).filter(|s| *s < state.sets.len()),
+        None if imported => state.sets[..own].iter().position(wanted),
+        None => state.sets.iter().rposition(wanted),
+    };
+    let place = place.ok_or("there is no such set")?;
+    state.choose_set(place);
+    let shown = state.set();
+    let example = set.is_none() && !imported;
+    let specimen = specimen.or_else(|| match screen {
+        "landmarks" if example => Some(2),
+        "space" if example => Some(6),
+        _ if example => Some(3),
+        _ if imported => (shown.entries.iter())
+            .position(|e| (e.picture.is_some() || e.model.is_some()) && e.complete()),
+        _ => None,
     });
-    state.choose(specimen.unwrap_or(match screen {
-        "landmarks" => 2,
-        "space" => 6,
-        _ => 3,
-    }));
-    if screen == "3d" {
+    if let Some(specimen) = specimen {
+        state.choose(specimen);
+    }
+    if screen == "3d" && example {
         state.mark = Some(4);
     }
-    app.editor.four = screen != "3d-one";
-    app.library.table = screen == "table";
     state.screen = match screen {
         "library" | "table" => Screen::Library,
         "space" => Screen::Space,
         _ => Screen::Landmarks,
     };
+    app.editor.four = screen != "3d-one";
+    app.follow_set();
+    app.library.table = screen == "table";
+    Ok(())
 }
 
 fn finish(result: Result<(), String>) -> ! {
+    clean();
     match result {
         Ok(()) => {
             println!("self-test passed");
@@ -159,6 +225,8 @@ impl Seen<'_> {
         // Thin lines are softened at both sides, but darker than anything where this looks.
         let dark = |c: &Color32| c.r().max(c.g()).max(c.b()) < 130;
         let light = |c: &Color32| c.r().min(c.g()).min(c.b()) > 200;
+        // Photographs in a test can have a single colour, but not that of the ground.
+        let specimen = |c: &Color32| !close(*c, theme::MOUNT, 8);
         match screen {
             "library" => {
                 // The sheet is scrolled to the chosen one, so which others are there depends on
@@ -187,10 +255,11 @@ impl Seen<'_> {
             }
             "landmarks" => {
                 // One of them is the ring of the landmark that is missing.
-                for i in 0..modan3_demo::LANDMARK_NAMES.len() {
+                let set = self.app.state.set();
+                for i in 0..set.landmarks.len() {
                     self.count(&format!("mark {i}"), 20, "red pixels", red)?;
                 }
-                for i in 0..modan3_demo::CURVES.len() {
+                for (i, _) in set.curves.iter().enumerate().filter(|c| !c.1.closed) {
                     self.count(&format!("curve {i}"), 10, "blue pixels", blue)?;
                 }
                 self.count("wire", 6, "dark pixels", dark)?;
@@ -208,6 +277,47 @@ impl Seen<'_> {
                 }
                 self.count("wire", 6, "dark pixels", dark)?;
                 self.numbers(1)
+            }
+            "imported-library" => {
+                self.shades("set 0", 8)?;
+                let cell = format!("cell {}", self.app.state.selected());
+                for place in [cell.as_str(), "portrait"] {
+                    self.count(place, 1000, "pixels of a specimen", specimen)?;
+                }
+                self.count("portrait", 40, "red pixels", red)
+            }
+            "imported-landmarks" => {
+                self.count("canvas", 5000, "pixels of a specimen", specimen)?;
+                let marks = &self.app.state.item().landmarks;
+                let placed = (0..marks.len()).filter(|m| marks[*m].at().is_some());
+                for i in placed.take(5) {
+                    self.count(&format!("mark {i}"), 12, "red pixels", red)?;
+                }
+                self.shades("row 0", 8)
+            }
+            "imported-3d" => {
+                for i in 0..4 {
+                    let view = format!("view {i}");
+                    self.count(&view, 1000, "pixels of a specimen", specimen)?;
+                    self.count(&view, 40, "red pixels", red)?;
+                }
+                Ok(())
+            }
+            "imported-space" if self.app.state.set().study.is_err() => {
+                // The reason stands in the middle.
+                self.count("no space", 40, "pixels like text", |c| {
+                    close(*c, self.theme.text, 40)
+                })
+            }
+            "imported-space" => {
+                self.shades("points", 20)?;
+                self.count("shape", 100, "red pixels", red)?;
+                for axis in ["axis 0", "axis 1"] {
+                    self.count(axis, 200, "pixels like text", |c| {
+                        close(*c, self.theme.text, 40)
+                    })?;
+                }
+                Ok(())
             }
             _ => {
                 let theme = self.theme;
@@ -234,7 +344,7 @@ impl Seen<'_> {
     /// cover another landmark.
     fn numbers(&self, needed: usize) -> Result<(), String> {
         let seen = &self.app.seen;
-        let there: Vec<String> = (0..modan3_demo::LANDMARK_NAMES.len())
+        let there: Vec<String> = (0..self.app.state.item().landmarks.len())
             .map(|m| format!("number {m}"))
             .filter(|n| seen.contains_key(n))
             .collect();

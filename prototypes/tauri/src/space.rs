@@ -1,7 +1,7 @@
 //! The shape space: the plot of the scores and the shape at a position in it.
 
 use modan3_core::plot::{ellipse, ticks};
-use modan3_demo::{GROUPS, LANDMARK_NAMES, around};
+use modan3_study::{Region, Study, around};
 use serde::{Deserialize, Serialize};
 
 use crate::{Api, Lattice, Result, short};
@@ -9,7 +9,8 @@ use crate::{Api, Lattice, Result, short};
 #[derive(Deserialize)]
 pub struct PlotRequest {
     axes: [usize; 2],
-    by_locality: bool,
+    /// The variable whose values have colours.
+    by: Option<usize>,
     /// Of the plot, in pixels.
     size: [f64; 2],
 }
@@ -31,7 +32,10 @@ pub struct Plot {
 
 #[derive(Serialize)]
 struct Group {
-    name: &'static str,
+    /// Empty if there is no variable.
+    name: String,
+    /// Its mark and colour, or none for all the others.
+    sign: Option<usize>,
     /// Indices into [`Plot::points`].
     members: Vec<usize>,
     hull: Vec<[f64; 2]>,
@@ -54,7 +58,8 @@ pub struct ShapeRequest {
     factor: f64,
     /// Width by height of the drawing.
     aspect: f64,
-    /// The specimen whose photograph is bent to the shape.
+    /// The specimen whose photograph is bent to the shape. If it has none, or is not complete,
+    /// that of the nearest one is.
     photograph: Option<usize>,
 }
 
@@ -64,50 +69,43 @@ pub struct Shape {
     /// The corners of the drawing.
     low: [f64; 2],
     high: [f64; 2],
-    grid: Lattice,
-    photograph: Option<Lattice>,
+    /// Not for shapes in space.
+    grid: Option<Lattice>,
+    photograph: Option<Bent>,
     distance: f64,
     nearest: Vec<(usize, f64)>,
     moved: Vec<(usize, f64)>,
 }
 
+/// A part of the photograph of a specimen, whose corners lie on the nodes.
+#[derive(Serialize)]
+struct Bent {
+    specimen: usize,
+    part: Region,
+    grid: Lattice,
+}
+
 impl Api {
-    pub fn plot(&self, request: PlotRequest) -> Result<Plot> {
-        let PlotRequest {
-            axes,
-            by_locality,
-            size,
-        } = request;
-        self.check(axes)?;
-        let study = &self.study;
+    pub fn plot(&self, set: u64, request: PlotRequest) -> Result<Plot> {
+        let PlotRequest { axes, by, size } = request;
+        let set = self.set(set)?;
+        let study = set.study.as_ref()?;
+        check(study, axes)?;
+        if by.is_some_and(|v| v >= set.variables.len()) {
+            return Err("no such variable".into());
+        }
         let at: Vec<[f64; 2]> = (0..study.analysed.len())
             .map(|i| study.score(i, axes))
             .collect();
-        let entry = |i: usize| &study.entries[study.analysed[i]];
-        let mut names: Vec<&'static str> = GROUPS.to_vec();
-        if by_locality {
-            names.clear();
-            for e in &study.entries {
-                if !names.contains(&e.locality) {
-                    names.push(e.locality);
-                }
-            }
-        }
-        let groups: Vec<Group> = names
-            .into_iter()
-            .map(|name| {
-                let belongs = |i: &usize| {
-                    let e = entry(*i);
-                    name == if by_locality {
-                        e.locality
-                    } else {
-                        GROUPS[e.group]
-                    }
-                };
-                let members: Vec<usize> = (0..at.len()).filter(belongs).collect();
+        let groups: Vec<Group> = (set.legend(by).into_iter())
+            .map(|group| {
+                let members: Vec<usize> = (group.members.iter())
+                    .filter_map(|i| study.analysed.binary_search(i).ok())
+                    .collect();
                 let places: Vec<[f64; 2]> = members.iter().map(|&i| at[i]).collect();
                 Group {
-                    name,
+                    name: group.name,
+                    sign: group.sign,
                     hull: study.hull(&members, axes),
                     ellipse: ellipse(&places, 0.9, 90).unwrap_or_default(),
                     members,
@@ -119,9 +117,10 @@ impl Api {
         let all: Vec<[f64; 2]> = groups
             .iter()
             .flat_map(|g| g.ellipse.iter().chain(&g.hull))
+            .chain(&at)
             .copied()
             .collect();
-        let (low, high) = widened(around(&all, 0.04), size[0] / size[1]);
+        let [low, high] = widened(around(&all, 0.04), size[0] / size[1]);
         let count = |k: usize, step: f64| ((high[k] - low[k]) / step).round().max(1.0) as usize;
         // Not more than nine numbers.
         let across = ticks(
@@ -158,47 +157,62 @@ impl Api {
         })
     }
 
-    pub fn shape(&self, request: ShapeRequest) -> Result<Shape> {
-        self.check(request.axes)?;
-        let study = &self.study;
-        let analysed = |entry: usize| study.analysed.iter().position(|&i| i == entry);
+    pub fn shape(&self, set: u64, request: ShapeRequest) -> Result<Shape> {
+        let set = self.set(set)?;
+        let study = set.study.as_ref()?;
+        check(study, request.axes)?;
         let at = match request.specimen {
-            Some(entry) => study.of_specimen(analysed(entry).ok_or("not in the analysis")?),
+            Some(entry) => {
+                let analysed = study.analysed.binary_search(&entry);
+                study.of_specimen(analysed.map_err(|_| "not in the analysis")?)
+            }
             None => study.at(request.axes, request.position),
         };
         let shape = study.exaggerated(&at.shape, request.factor);
         // As wide as the grid of the mean itself.
-        let (low, high) = widened(around(&study.mean, 0.17), request.aspect);
-        let photograph = request
-            .photograph
-            .filter(|i| *i < study.entries.len())
-            .and_then(|i| study.draped(i, &shape, [27, 33]));
+        let [low, high] = widened(around(&study.mean, 0.17), request.aspect);
+        let bent = |specimen: usize| {
+            let entry = (set.entries.get(specimen)).filter(|e| e.picture.is_some())?;
+            let own: Vec<[f64; 2]> = super::pairs(&set.configuration(entry)?);
+            let part = entry.region(0.15)?;
+            let grid = study.draped(&own, part, &shape, [27, 33])?;
+            Some(Bent {
+                specimen,
+                part,
+                grid: Lattice {
+                    area: Vec::new(),
+                    ..grid.into()
+                },
+            })
+        };
+        let photograph = request.photograph.and_then(|chosen| {
+            let near = at.nearest.iter().map(|n| n.0);
+            std::iter::once(chosen).chain(near).find_map(bent)
+        });
         Ok(Shape {
             shape: short(&shape),
             low,
             high,
-            grid: study.grid(&shape, 16).into(),
-            photograph: photograph.map(|g| Lattice {
-                area: Vec::new(),
-                ..g.into()
-            }),
+            grid: study.grid(&shape, 16).map(Lattice::from),
+            photograph,
             distance: at.distance,
-            nearest: at.nearest.into_iter().take(12).collect(),
-            moved: at.moved.into_iter().take(LANDMARK_NAMES.len()).collect(),
+            nearest: at.nearest,
+            moved: at.moved.into_iter().take(3).collect(),
         })
-    }
-
-    fn check(&self, axes: [usize; 2]) -> Result<()> {
-        let known = self.study.pca.components.len();
-        if axes[0] == axes[1] || axes.iter().any(|a| *a >= known) {
-            return Err("no such axes".into());
-        }
-        Ok(())
     }
 }
 
+fn check(study: &Study, axes: [usize; 2]) -> Result<()> {
+    let known = study.pca.components.len();
+    if axes[0] == axes[1] || axes.iter().any(|a| *a >= known) {
+        return Err("no such axes".into());
+    }
+    Ok(())
+}
+
 /// A box made wider or higher around its middle until its sides have this ratio.
-fn widened((low, high): ([f64; 2], [f64; 2]), aspect: f64) -> ([f64; 2], [f64; 2]) {
+fn widened(region: Option<Region>, aspect: f64) -> Region {
+    let [low, high] = region.unwrap_or([[0.0; 2], [1.0; 2]]);
     let [w, h] = [high[0] - low[0], high[1] - low[1]];
     let aspect = if aspect.is_finite() && aspect > 0.0 {
         aspect
@@ -206,29 +220,42 @@ fn widened((low, high): ([f64; 2], [f64; 2]), aspect: f64) -> ([f64; 2], [f64; 2
         1.0
     };
     let more = [(h * aspect - w).max(0.0), (w / aspect - h).max(0.0)].map(|v| v / 2.0);
-    (
+    [
         [low[0] - more[0], low[1] - more[1]],
         [high[0] + more[0], high[1] + more[1]],
-    )
+    ]
+}
+
+#[cfg(test)]
+impl ShapeRequest {
+    pub(crate) fn of_specimen(specimen: usize) -> Self {
+        Self {
+            axes: [0, 1],
+            position: [0.0; 2],
+            specimen: Some(specimen),
+            factor: 1.0,
+            aspect: 1.0,
+            photograph: Some(specimen),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn photos(api: &Api) -> u64 {
+        api.state().own[1].id
+    }
+
     #[test]
     fn both_axes_of_the_plot_have_one_scale_and_one_step() {
-        let api = Api::open(None).unwrap();
+        let api = Api::open(None, None);
         for size in [[640.0, 700.0], [400.0, 560.0], [1700.0, 1200.0]] {
-            for by_locality in [false, true] {
+            for by in [None, Some(0), Some(1)] {
                 let axes = [0, 1];
-                let plot = api
-                    .plot(PlotRequest {
-                        axes,
-                        by_locality,
-                        size,
-                    })
-                    .unwrap();
+                let request = PlotRequest { axes, by, size };
+                let plot = api.plot(photos(&api), request).unwrap();
                 let scale = [0, 1].map(|k| size[k] / (plot.high[k] - plot.low[k]));
                 assert!((scale[0] / scale[1] - 1.0).abs() < 1e-9);
                 let step = plot.ticks.each_ref().map(|t| t[1] - t[0]);
@@ -246,22 +273,35 @@ mod tests {
 
     #[test]
     fn the_shape_of_a_specimen_carries_its_photograph() {
-        let api = Api::open(None).unwrap();
-        let ask = |specimen, factor| ShapeRequest {
-            axes: [0, 1],
-            position: [0.0; 2],
-            specimen,
-            factor,
-            aspect: 1.0,
-            photograph: specimen,
-        };
-        let own = api.shape(ask(Some(5), 1.0)).unwrap();
-        assert!(own.photograph.is_some() && own.nearest[0].0 == 5);
-        let mean = api.shape(ask(None, 3.0)).unwrap();
-        assert!(mean.distance < 1e-9 && mean.grid.area.iter().all(|a| (a - 1.0).abs() < 1e-6));
-        assert!(api.shape(ask(Some(2), 1.0)).is_err());
-        let mut same = ask(None, 1.0);
-        same.axes = [1, 1];
-        assert!(api.shape(same).is_err());
+        let api = Api::open(None, None);
+        let shape = |request| api.shape(photos(&api), request);
+        let own = shape(ShapeRequest::of_specimen(5)).unwrap();
+        let whose = |shape: &Shape| shape.photograph.as_ref().map(|p| p.specimen);
+        assert!(whose(&own) == Some(5) && own.nearest[0].0 == 5);
+        let mean = shape(ShapeRequest {
+            specimen: None,
+            factor: 3.0,
+            ..ShapeRequest::of_specimen(5)
+        });
+        let mean = mean.unwrap();
+        let same = |a: &f32| (a - 1.0).abs() < 1e-6;
+        assert!(mean.distance < 1e-9 && mean.grid.unwrap().area.iter().all(same));
+        let unfinished = shape(ShapeRequest::of_specimen(2));
+        assert!(unfinished.is_err());
+        // One without a picture shows that of the nearest with one.
+        let drawn = shape(ShapeRequest::of_specimen(9)).unwrap();
+        let with = |n: &&(usize, f64)| api.state().own[1].entries[n.0].picture.is_some();
+        let near = drawn.nearest.iter().find(with).unwrap().0;
+        assert!(near != 9 && whose(&drawn) == Some(near));
+        let none = shape(ShapeRequest {
+            photograph: None,
+            ..ShapeRequest::of_specimen(5)
+        });
+        assert!(none.unwrap().photograph.is_none());
+        let one_axis = shape(ShapeRequest {
+            axes: [1, 1],
+            ..ShapeRequest::of_specimen(5)
+        });
+        assert!(one_axis.is_err());
     }
 }

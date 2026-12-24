@@ -1,19 +1,33 @@
 # GUI prototypes
 
 egui and Tauri side by side, until one hits a wall (devlog P01 §0). Both show the same three screens
-(specimens, landmarks, shape space) as `docs/design.md` describes them, with the same invented
-trilobites from `demo/`, and call the same `modan3-core` functions. Nothing is saved. They are
-outside the main workspace: own lockfiles, Rust 1.95 or newer, built only by the release workflow.
+(specimens, landmarks, shape space) as `docs/design.md` describes them, and call the same
+`modan3-core` functions. Nothing is saved. They are outside the main workspace: own lockfiles,
+Rust 1.95 or newer, built only by the release workflow.
+
+- `study/`: what the screens show, without any GUI: sets of specimens with their analysis, pictures and
+  models, and the import of a Modan2 library. Whatever both need belongs here, or in the core.
+- `demo/`: the invented trilobites.
+- `egui/`, `tauri/`: the windows.
+
+An imported library is copied to `PaleoBytes/Modan3 prototype` in the local data folder of the user, not
+where Modan3 itself will keep its library, and both prototypes share it. `MODAN3_PROTOTYPE_DATA` names
+another folder. A copy is replaced by the next import and removed once no program shows it.
 
 `fonts/` holds IBM Plex Sans KR and IBM Plex Sans (SIL Open Font License, `OFL.txt`), taken from the
 official packages and only unpacked from WOFF.
 
 ```sh
-cd prototypes/egui  && cargo run --release -- path/to/mesh.obj
-cd prototypes/tauri && cargo run --release -- path/to/mesh.obj
+cd prototypes/egui  && cargo run --release -- [path/to/Modan2.db | path/to/mesh.obj]
+cd prototypes/tauri && cargo run --release -- [path/to/Modan2.db | path/to/mesh.obj]
+cd prototypes/study && cargo run --release --example look -- SHELF [path/to/Modan2.db]
 ```
 
-The mesh opens beside the demo data as "연 파일".
+A library is imported, a mesh opens beside the demo data as "연 파일". `look` imports a library into the
+folder `SHELF` and lists what is in it, without a window.
+
+Real libraries are private and this repository is public: no names, values or pictures of them in
+code, tests, documents or commit messages.
 
 Linux packages (Ubuntu): egui on X11 needs `libxkbcommon-x11-0`; building Tauri needs
 `pkg-config libwebkit2gtk-4.1-dev`.
@@ -25,6 +39,7 @@ Linux packages (Ubuntu): egui on X11 needs `libxkbcommon-x11-0`; building Tauri 
 ## Packaging
 
 `package.sh VERSION OUT_DIR` builds both for the current OS and packs them; `smoke.sh ARCHIVE
-SCREENS_DIR` unpacks the archive and runs each program with `--self-test DIR`, which goes through
-the screens, saves what was drawn and fails if something is missing, such as the surface in a 3D view. `.github/workflows/release.yml`
-runs both on the three OSes. The self-test does not cover typing Korean.
+SCREENS_DIR` unpacks the archive and runs each program with `--self-test DIR Modan2.db`, which imports the
+small library of the core's tests, goes through the screens, saves what was drawn and fails if something
+is missing, such as the surface in a 3D view. `.github/workflows/release.yml` runs both on the three
+OSes. The self-test does not cover typing Korean and the file dialog.

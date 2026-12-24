@@ -1,13 +1,16 @@
-// Placing landmarks and curves on a photograph or a scan: the tools, the pointer, the keys
+// Placing landmarks and curves on a photograph or a model: the tools, the pointer, the keys
 // and the page around the canvas. What is on the canvas is in plate.js.
 
-import { $, $$, choice, choose, code, current, data, digits, invoke, latest, make, meaning, placed, report, reveal, ring, sets, setCounts, short, state, stepper, touch, written } from "./state.js";
-import { CANVAS, OUTLINE, PAGE, draw, flat, forget, frameAt, frames, hand, inFrame, is3d, isHidden, onPaint, onPicture, onScreen, scaleBar, show, solid, target, under } from "./plate.js";
+import { $, $$, ask, boxes, choice, choose, code, current, digits, known, label, latest, make, meaning, more, placed, report, reveal, ring, setCounts, short, state, stepper, touch, untraced, written } from "./state.js";
+import { CANVAS, PAGE, canPlace, draw, fitAgain, flat, forget, frameAt, frames, hand, inFrame, inPlane, is3d, isClosed, isHidden, onPaint, onPicture, onScreen, percent, scaleBar, show, solid, target, under } from "./plate.js";
 import { back, remember } from "./history.js";
-import { paintTile, shortage } from "./library.js";
+import { FONT, nameIn, putName, widthOf } from "./names.js";
+import { shortage } from "./library.js";
 import { multiply, transpose, turn } from "./surface.js";
+import { repaint, unwatch, watch } from "./tiles.js";
 
 const LIST = $("#points");
+const STRIP = $("#strip");
 
 // Changes ------------------------------------------------------------------------------
 
@@ -18,11 +21,13 @@ const spotInHand = () =>
     : { s: current(), landmark: hand.landmark };
 const at = ({ s, landmark, curve, point }) => (landmark === undefined ? s.traces[curve][point] : s.landmarks[landmark]);
 
-/** Every way to move a point ends here. A photograph has no points beside it. */
+/** Every way to move a point ends here. None is put beside a picture, but one that lies there
+ *  already does not jump. */
 function put(spot, p, kind, within) {
   const { s, landmark, curve, point } = spot;
-  if (s.photo !== undefined) p = p.map((v, k) => Math.min(data.picture[k], Math.max(0, v)));
-  if (String(p) === String(at(spot))) return;
+  const old = at(spot);
+  if (s.picture) p = p.map((v, k) => Math.min(Math.max(s.picture[k], old?.[k] ?? 0), Math.max(Math.min(0, old?.[k] ?? 0), v)));
+  if (String(p) === String(old)) return;
   remember(s, kind, within);
   if (landmark === undefined) {
     s.traces[curve][point] = p;
@@ -37,8 +42,8 @@ function put(spot, p, kind, within) {
 let turnOf = 0;
 /** The place on the surface that is asked for, until the answer is there. */
 let aimed = null;
-/** Moves a landmark of a scan to the surface below a place of a view. Only the newest place
- *  is looked up. */
+/** Moves a landmark to the surface below a place of a view. Only the newest place is looked
+ *  up. */
 const slide = latest(async (aim) => {
   try {
     const p = aim.turn === turnOf && (await pick(aim.spot.s, aim.frame, aim.at));
@@ -48,10 +53,12 @@ const slide = latest(async (aim) => {
   }
 });
 function aimAt(aim) {
+  const { spot, frame, kind, within } = aim;
+  if (!spot.s.model) return put(spot, inPlane(frame, spot.s, at(spot), aim.at), kind, within);
   aimed = { turn: turnOf, ...aim };
   slide(aimed);
 }
-const pick = (s, frame, [x, y]) => invoke("pick", { scan: s.scan, ...frame.camera.ray(x - frame.x, y - frame.y) });
+const pick = (s, frame, [x, y]) => ask("pick", s.set, { specimen: s.index, ...frame.camera.ray(x - frame.x, y - frame.y) });
 
 function takeBack(again) {
   // What the pointer holds would be put where it was not.
@@ -60,7 +67,7 @@ function takeBack(again) {
   const s = back(again);
   if (!s) return;
   if (s !== current()) choose(s);
-  // A file from outside has as many landmarks as were placed.
+  // A set without a list of landmarks has as many as were placed.
   hand.landmark = Math.max(0, Math.min(hand.landmark, s.landmarks.length - 1));
   touch(s);
 }
@@ -72,7 +79,7 @@ function remove() {
   if (hand.tool === "curve" || !s.landmarks[hand.landmark]) return;
   turnOf++;
   remember(s);
-  if (s.set === "file") {
+  if (s.set.free) {
     s.landmarks.splice(hand.landmark, 1);
     s.absent.splice(hand.landmark, 1);
     hand.landmark = Math.max(0, hand.landmark - 1);
@@ -91,30 +98,49 @@ function setAbsent(s, i, absent) {
   const next = s.landmarks.findIndex((p, k) => !p && !s.absent[k]);
   if (absent && next >= 0) hand.landmark = next;
   touch(s);
-  reveal(LIST, LIST.children, hand.landmark);
+  showRow(hand.landmark);
 }
 
 // The bar below the canvas --------------------------------------------------------------
 
 let hintFor = "";
+let footFor = "";
 /** What a click will do, zoom and scale. */
 function foot(wait) {
   const s = current();
   const next = target();
   // The button must not be replaced between pressing and releasing the mouse.
-  const key = [wait, s.set, s.index, hand.tool, hand.curve, next, hand.landmark, s.absent.join()].join();
-  if (key !== hintFor) {
-    hintFor = key;
+  const key = [s.set.id, s.index, s.problem, hand.tool, hand.curve, next, hand.landmark, s.landmarks.length, s.absent.join(), CANVAS.clientWidth].join();
+  const longest = CANVAS.clientWidth < 620 ? 70 : 120;
+  const { width, text } = wait ? { width: 0, text: "" } : scaleBar(longest);
+  zoomText(`${Math.round(percent())}%`);
+  const now = [key, wait, width, text].join();
+  if (now === footFor) return;
+  footFor = now;
+  if (key !== hintFor || wait) {
+    hintFor = wait ? "" : key;
     $("#hint").replaceChildren(...(wait ? [wait] : hint(s, next)));
   }
-  $("#scale").hidden = Boolean(wait);
-  zoomText(`${Math.round(100 * (is3d() ? solid : flat).zoom)}%`);
-  if (wait) return;
-  const { width, text } = scaleBar();
   $("#scale span").style.width = `${width}px`;
-  $("#scale small").replaceChildren(text, is3d() ? " (단위 없음)" : "");
+  $("#scale small").textContent = text;
+  // As wide as its longest bar, so that nothing moves while one zooms.
+  $("#scale").style.width = `${longest + 10 + widthOf(text, FONT.small)}px`;
+  makeRoom(Boolean(wait));
 }
 let zoomText = () => {};
+
+/** What matters less than the landmark and its button goes until the rest has room, and all
+ *  of it: first the long name, then the scale, then what to do. */
+function makeRoom(alone) {
+  const [words, scale] = [$("#hint"), $("#scale")];
+  const parts = [...$$(".what", words), scale, ...$$(".more", words)];
+  for (const part of parts) part.hidden = alone;
+  const tight = () => words.scrollWidth > words.clientWidth;
+  for (const part of parts) if (tight()) part.hidden = true;
+  // What is wrong is cut off rather than left out; the library has all of it.
+  words.classList.remove("tight");
+  words.classList.toggle("tight", tight());
+}
 
 function hint(s, next) {
   const button = (text, i, absent) => {
@@ -124,84 +150,135 @@ function hint(s, next) {
   };
   const quiet = (text) => make("span", { className: "quiet more" }, text);
   const name = (i) => [
-    make("b", {}, `${i + 1} ${code(s, i)}`),
-    s.set === "file" ? "" : make("span", { className: "what" }, meaning(s, i)),
+    nameIn("b", label(s, i), FONT.bold, 120),
+    more(s, i) ? make("span", { className: "what" }, nameIn("span", more(s, i), FONT.text, 170)) : "",
   ];
-  if (hand.tool === "curve") return [hand.curve === OUTLINE ? "윤곽에 포인터를 대고 점을 끌어 고치세요" : "흰 점을 끌어 곡선을 고치세요"];
+  if (hand.tool === "curve") return [isClosed(s, hand.curve) ? "흰 선은 찍은 윤곽, 파란 선은 복원한 윤곽" : "흰 점을 끌어 곡선을 고치세요"];
   const absent = s.absent.filter(Boolean).length;
-  if (s.absent[hand.landmark]) return [...name(hand.landmark), quiet("이 표본에 없는 점"), button("다시 찍기", hand.landmark, false)];
-  if (hand.tool === "select") return ["랜드마크를 끌어 옮기세요"];
-  if (next === null) return [absent ? `${placed(s)}개를 찍었고 ${absent}개는 없는 점입니다` : "랜드마크를 모두 찍었습니다"];
-  const what = is3d() ? "모델을" : s.photograph ? "사진을" : "그림을";
-  const words = [ring(), ...name(next), quiet(`${what} 눌러 찍으세요`)];
-  return s.set === "file" ? words : [...words, button("없는 점으로 두기", next, true)];
+  if (s.absent[hand.landmark]) return [...name(hand.landmark), quiet("없는 점"), button("다시 찍기", hand.landmark, false)];
+  // Why there is nothing to see below the landmarks.
+  const problem = s.problem ? make("span", { className: "alert problem", title: s.problem }, s.problem) : null;
+  if (problem && (next === null || hand.tool === "select")) return [problem];
+  if (hand.tool === "select") return [placed(s) ? "랜드마크를 끌어 옮기세요" : "찍은 랜드마크가 없습니다"];
+  if (!canPlace(s)) return ["모델이 없어 새로 찍을 수 없습니다"];
+  if (next === null) {
+    if (absent) return [`${placed(s)}개를 찍었고 ${absent}개는 없는 점입니다`];
+    return ["랜드마크를 모두 찍었습니다", untraced(s) ? quiet("찍지 않은 곡선이 있습니다") : ""];
+  }
+  const what = is3d() ? "모델을" : s.picture ? "사진을" : "그림을";
+  const words = [ring(), ...name(next), problem ?? quiet(`${what} 눌러 찍으세요`)];
+  return s.set.free ? words : [...words, button("없는 점으로 두기", next, true)];
 }
 
 // The panel on the right ------------------------------------------------------------------
 
-/** The rows stay as long as they fit, so that one can press them while something changes. */
+const axesOf = () => (is3d() ? ["x", "y", "z"] : ["x", "y"]);
+const ROW = 28;
+/** Above the first row. */
+const ABOVE = 4;
+/** Only the rows in sight are there. They stay as long as they are, so that one can press
+ *  them while something changes. */
+let rows = new Map();
 let rowsFor = "";
-function rows(s, axes) {
-  const key = [s.set, axes, s.landmarks.length].join();
-  if (key === rowsFor) return [...LIST.children];
-  rowsFor = key;
-  const rows = s.landmarks.map((_, i) => {
-    const span = (className) => make("span", { className });
-    const row = make("button", { className: "row" }, make("span", { className: "no quiet" }, String(i + 1)), span("code"), span("what quiet"));
-    row.append(...axes.map(() => span("at")), span("state"));
-    row.setAttribute("role", "option");
-    row.addEventListener("click", () => select(i));
-    return row;
-  });
-  LIST.style.paddingBottom = "";
-  LIST.scrollTop = 0;
-  LIST.replaceChildren(...rows);
-  if (!rows.length) LIST.append(make("p", { className: "empty" }, "아직 없습니다. 모델을 눌러 찍으세요."));
-  return rows;
+
+function makeRow(i, axes) {
+  const span = (className) => make("span", { className });
+  const row = make("button", { className: "row" }, make("span", { className: "no quiet" }, String(i + 1)), span("code"), span("what quiet"));
+  row.append(...axes.map(() => span("at")), span("state"));
+  row.style.top = `${ROW * i}px`;
+  row.setAttribute("role", "option");
+  row.addEventListener("click", () => select(i));
+  return row;
 }
 
-/** As many digits as there is room for. */
-function columns(s, axes) {
+/** As many digits as there is room for, and the width of the names. */
+let columns = { digits: 0, code: 0, what: 0 };
+function measure(s, axes) {
   const all = s.landmarks.flatMap((p) => p ?? []);
   let n = digits(s);
-  const longest = () => Math.max(6, ...all.map((v) => written(v, n).length));
-  while (n > 0 && n <= 8 && longest() > 10) n--;
+  const longest = () => all.reduce((most, v) => Math.max(most, written(v, n).length), 6);
+  let most = longest();
+  while (n > 0 && n <= 8 && most > 10) {
+    n--;
+    most = longest();
+  }
   // All digits have one width.
-  const width = Math.ceil(7.8 * longest()) + 6;
-  const panel = LIST.parentElement;
-  panel.style.setProperty("--at", `${width}px`);
+  const width = Math.ceil(7.8 * most) + 6;
+  LIST.parentElement.style.setProperty("--at", `${width}px`);
+  const names = s.landmarks.map((_, i) => i);
+  const widest = (text, font) => names.reduce((most, i) => Math.max(most, widthOf(text(i), font)), 0);
+  const codes = widest((i) => code(s, i), FONT.bold);
+  const code_ = codes ? Math.max(32, Math.min(72, Math.ceil(codes) + 8)) : 0;
+  const room = LIST.clientWidth - 52 - code_ - axes.length * width;
   // A name that is cut off says less than none.
-  const g = document.createElement("canvas").getContext("2d");
-  g.font = "13px Plex";
-  const names = s.landmarks.map((_, i) => g.measureText(meaning(s, i)).width);
-  LIST.classList.toggle("bare", LIST.clientWidth - (s.set === "file" ? 52 : 84) - axes.length * width < Math.max(0, ...names));
-  return n;
+  const said = widest((i) => more(s, i), FONT.text) <= room;
+  // Then the short ones may take what the others leave.
+  columns = { digits: n, code: said || !codes ? code_ : code_ + Math.max(0, room), what: said ? room : codes ? 0 : room };
+  LIST.style.setProperty("--code", `${columns.code}px`);
 }
 
 function list() {
   const s = current();
-  const axes = is3d() ? ["x", "y", "z"] : ["x", "y"];
-  const n = columns(s, axes);
-  const next = target();
-  const count = s.set === "file" ? String(placed(s)) : `${placed(s)}/${s.landmarks.length}`;
+  const axes = axesOf();
+  measure(s, axes);
+  const none = !s.landmarks.length;
+  const count = s.set.free ? String(placed(s)) : `${placed(s)}/${s.landmarks.length}`;
   $("#points-head").replaceChildren(
     make("h2", {}, "랜드마크"),
-    make("span", { className: short(s) ? "alert" : "quiet" }, count),
-    ...axes.map((a) => make("span", { className: "at" }, a)),
+    make("span", { className: short(s) ? "alert" : "quiet" }, none ? "" : count),
+    ...(none ? [] : axes).map((a) => make("span", { className: "at" }, a)),
   );
-  rows(s, axes).forEach((row, i) => {
+  $("#points .empty").hidden = !none;
+  const key = [s.set.id, axes, s.landmarks.length].join();
+  if (key !== rowsFor) {
+    rowsFor = key;
+    rows.clear();
+    $("#points .all").replaceChildren();
+    $("#points .all").style.height = `${ROW * s.landmarks.length}px`;
+    LIST.style.paddingBottom = "";
+    LIST.scrollTop = 0;
+  }
+  fill();
+}
+
+/** Makes the rows in sight, and writes into them. */
+function fill() {
+  const s = current();
+  const axes = axesOf();
+  const next = target();
+  const first = Math.max(0, Math.floor((LIST.scrollTop - ABOVE) / ROW) - 2);
+  const last = Math.min(s.landmarks.length, Math.ceil((LIST.scrollTop + LIST.clientHeight) / ROW) + 2);
+  for (const [i, row] of rows) {
+    // One with the focus must not lose it.
+    if ((i >= first && i < last) || row === document.activeElement) continue;
+    row.remove();
+    rows.delete(i);
+  }
+  for (let i = first; i < last; i++) {
     const p = s.landmarks[i];
-    if (!p && !s.landmarks.length) return;
+    if (!rows.has(i)) {
+      const row = makeRow(i, axes);
+      const after = [...rows].filter(([k]) => k > i).sort(([a], [b]) => a - b)[0]?.[1] ?? null;
+      $("#points .all").insertBefore(row, after);
+      rows.set(i, row);
+    }
+    const row = rows.get(i);
     const parts = [...row.children];
-    parts[1].textContent = code(s, i);
-    parts[2].textContent = meaning(s, i);
-    axes.forEach((_, k) => (parts[3 + k].textContent = p ? written(p[k], n) : ""));
+    putName(parts[1], code(s, i), FONT.bold, columns.code - 4);
+    putName(parts[2], columns.what ? more(s, i) : "", FONT.text, columns.what);
+    if (!columns.what) row.title = meaning(s, i);
+    axes.forEach((_, k) => (parts[3 + k].textContent = p ? written(p[k], columns.digits) : ""));
     const missing = parts[3 + axes.length];
-    missing.textContent = p ? "" : s.absent[i] ? "없음" : i === next ? "찍을 차례" : "안 찍음";
-    missing.className = i === next ? "state alert" : "state quiet";
+    missing.className = s.absent[i] ? "state quiet" : "state short";
+    if (s.absent[i]) missing.textContent = "없는 점";
+    else if (!p) missing.replaceChildren(ring(), i === next ? "찍을 차례" : "안 찍음");
     row.classList.toggle("missing", !p);
     row.setAttribute("aria-selected", String(i === hand.landmark && hand.tool !== "curve"));
-  });
+  }
+}
+function showRow(i) {
+  reveal(LIST, current().landmarks.length, (i) => [ABOVE + ROW * i, ABOVE + ROW * (i + 1)], i);
+  fill();
 }
 
 /** The fields, each with the point that it was filled for: another one may be in hand by the
@@ -210,18 +287,20 @@ let fields = [];
 let why = "";
 function chosen() {
   const s = current();
-  const axes = is3d() ? ["x", "y", "z"] : ["x", "y"];
+  const axes = axesOf();
   if (fields.length !== axes.length) {
     fields = axes.map((axis, k) => {
       const input = make("input", { autocomplete: "off", spellcheck: false });
       const field = { input, spot: null, box: make("label", { className: "field number" }, make("span", { className: "quiet" }, axis), input) };
       input.addEventListener("change", () => typed(field, k));
-      input.addEventListener("blur", chosen);
+      input.addEventListener("blur", () => current() && chosen());
       input.addEventListener("keydown", (e) => e.key === "Enter" && input.blur());
       return field;
     });
     $("#chosen .fields").replaceChildren(...fields.map((f) => f.box));
   }
+  // Until the first one is placed there is nothing to say.
+  $("#chosen").hidden = hand.tool !== "curve" && !s.landmarks.length;
   const spot = spotInHand();
   const p = at(spot);
   const texts = axes.map((_, k) => (p ? written(p[k], digits(s)) : ""));
@@ -231,29 +310,29 @@ function chosen() {
     f.input.disabled = !p;
     f.input.value = texts[k];
   });
+  $("#chosen .fields").classList.toggle("three", axes.length === 3);
   $("#chosen .fields").classList.toggle("stacked", texts.some((t) => t.length > 8));
   $("#chosen .alert").textContent = why;
 
   const [title, words] =
     hand.tool === "curve"
-      ? [curveNames()[hand.curve], `점 ${hand.point + 1}/${s.traces[hand.curve].length}`]
-      : s.landmarks.length
-        ? [`${hand.landmark + 1} ${code(s, hand.landmark)}`, s.set === "file" ? "" : meaning(s, hand.landmark)]
-        : ["랜드마크", ""];
-  $("#chosen h2").textContent = title;
-  $("#chosen .head span").textContent = words;
+      ? [s.set.curves[hand.curve].name, `점 ${hand.point + 1}/${s.traces[hand.curve].length}`]
+      : [label(s, hand.landmark), more(s, hand.landmark)];
+  const room = $("#chosen").clientWidth - 32 - 70;
+  putName($("#chosen h2"), title, FONT.group, words ? Math.min(widthOf(title, FONT.group), 0.6 * room) : room);
+  putName($("#chosen .head span"), words, FONT.text, room - widthOf($("#chosen h2").textContent, FONT.group) - 8);
   $("#erase").hidden = hand.tool === "curve";
   $("#erase").disabled = !p;
 }
 
 function typed({ input, spot }, k) {
   const text = input.value.trim().replace(/−/g, "-");
-  const [value, end] = [Number(text), data.picture[k]];
+  const [value, end] = [Number(text), spot.s.picture?.[k]];
   const p = at(spot);
   why = "";
-  if (!p || !text) return chosen();
+  if (!p || !text || !known(spot.s.set)) return chosen();
   if (!Number.isFinite(value)) why = "숫자로 적어야 합니다.";
-  else if (spot.s.photo !== undefined && (value < 0 || value > end)) why = `사진 안의 ${"xy"[k]}는 0부터 ${end}까지입니다.`;
+  else if (spot.s.picture && (value < 0 || value > end)) why = `사진 안의 ${"xy"[k]}는 0부터 ${end}까지입니다.`;
   if (why) return chosen();
   turnOf++;
   put(spot, p.map((v, i) => (i === k ? value : v)));
@@ -261,58 +340,78 @@ function typed({ input, spot }, k) {
 
 /** The rows of the curves stay too, so that their buttons can be pressed again and again. */
 let curveRows = [];
-const curveNames = () => [...data.curves.map((c) => c[0]), "몸 윤곽"];
-function makeCurves() {
-  curveRows = curveNames().map((name, c) => {
-    const pick = make("button", {}, name);
+function makeCurves(set) {
+  curveRows = set.curves.map(({ name, closed }, c) => {
+    const [what, low, high] = closed ? ["하모닉", 1, 40] : ["준랜드마크", 2, 200];
+    // Beside its name there is room for the buttons and for what is said of it.
+    const pick = make("button", {}, nameIn("span", name, FONT.text, closed ? 110 : 120));
     const take = () => {
+      if (!current().traces[c].length) return;
       if (hand.curve !== c) Object.assign(hand, { curve: c, point: 0 });
       setTool("curve");
     };
     pick.addEventListener("click", take);
     const step = make("span", { className: "stepper" });
-    const [what, low, high] = c === OUTLINE ? ["하모닉", 1, 40] : ["준랜드마크", 2, 200];
+    const count = () => (closed ? current().harmonics : set.counts)[c];
     const text = stepper(step, what, (by) => {
       const s = current();
-      const now = c === OUTLINE ? s.harmonics : data.counts[c];
-      const value = Math.max(low, Math.min(high, now + by));
+      const value = Math.max(low, Math.min(high, count() + by));
       take();
-      if (value === now) return;
+      if (value === count()) return;
       remember(s, `count ${c}`);
-      if (c === OUTLINE) s.harmonics = value;
-      else setCounts(data.counts.map((n, i) => (i === c ? value : n)));
+      const changed = (counts) => counts.map((n, i) => (i === c ? value : n));
+      if (closed) s.harmonics = changed(s.harmonics);
+      else setCounts(set, changed(set.counts));
       touch(s);
     });
-    const row = make("div", { className: "row" }, pick, c === OUTLINE ? make("span", { className: "quiet" }, what) : null, step);
-    return { row, text };
+    // The harmonics are those of its outline, but semi-landmarks have one number for all specimens.
+    const beside = make("span");
+    const row = make("div", { className: "row" }, pick, beside, step);
+    const update = () => {
+      const there = current().traces[c].length > 0;
+      pick.disabled = !there;
+      step.hidden = closed && !there;
+      beside.className = there ? "quiet" : "alert";
+      beside.textContent = !there ? "안 찍음" : closed ? what : "";
+      text(String(count()));
+      row.setAttribute("aria-selected", String(hand.tool === "curve" && c === hand.curve));
+    };
+    return { row, update };
   });
   $("#curves > :last-child").replaceChildren(...curveRows.map((r) => r.row));
+  $("#curves small").hidden = !set.curves.some((c) => !c.closed);
 }
 
 /** Everything around the canvas, and the canvas. */
 function page() {
+  const s = current();
   const solidNow = is3d();
-  if (solidNow && hand.tool === "curve") hand.tool = "landmark";
+  const curves = !solidNow && s.set.curves.length > 0;
+  const traced = s.traces.findIndex((t) => t.length);
+  if (hand.tool === "curve" && !s.traces[hand.curve]?.length) {
+    Object.assign(hand, traced < 0 || !curves ? { tool: "landmark" } : { curve: traced, point: 0 });
+  }
   for (const button of $$("#tools [data-tool]")) {
     button.setAttribute("aria-pressed", String(button.dataset.tool === hand.tool));
-    button.hidden = solidNow && button.dataset.tool === "curve";
+    if (button.dataset.tool !== "curve") continue;
+    button.hidden = !curves;
+    button.disabled = traced < 0;
   }
-  $("#curves").hidden = $("#show-curves").hidden = solidNow;
-  $("#show-wire").hidden = state.set === "file";
+  $("#curves").hidden = !curves;
+  $("#show-curves").hidden = !s.set.curves.some((c) => !c.closed);
+  $("#show-wire").hidden = !s.set.edges;
   // Four small views have the number of what is in hand anyway, and room for no others.
   $("#show-numbers").hidden = solidNow && solid.four;
   $("#views").hidden = !solidNow;
   $("#fit").title = solidNow ? "처음 방향으로" : "창에 맞춤";
   $("#fit").setAttribute("aria-label", $("#fit").title);
-  curveRows.forEach(({ row, text }, c) => {
-    text(String(c === OUTLINE ? current().harmonics : data.counts[c]));
-    row.setAttribute("aria-selected", String(hand.tool === "curve" && c === hand.curve));
-  });
-  CANVAS.style.cursor = hand.tool === "landmark" && target() !== null ? "crosshair" : "default";
+  curveRows.forEach((r) => r.update());
+  cursor(false);
   chosen();
   list();
   draw();
 }
+const cursor = (over) => (CANVAS.style.cursor = over ? "move" : hand.tool === "landmark" && target() !== null ? "crosshair" : "default");
 
 function setTool(name) {
   hand.tool = name;
@@ -323,45 +422,53 @@ function select(i) {
   why = "";
   if (hand.tool === "curve") hand.tool = "select";
   page();
-  reveal(LIST, LIST.children, i);
+  showRow(i);
 }
 
 // The strip on the left --------------------------------------------------------------------
 
-function caption(s, tile) {
+function caption(s, tile, room) {
   const [name, count] = tile.lastChild.children;
-  name.textContent = s.name;
-  count.replaceChildren(shortage(s) ?? "");
+  const missing = shortage(s);
+  count.replaceChildren(missing ?? "");
+  const width = missing ? widthOf(missing.textContent, FONT.text) + 18 : 0;
+  putName(name, s.name, s === current() ? FONT.bold : FONT.text, room - width);
 }
+
+const captionRoom = () => STRIP.clientWidth - 13;
 
 let stripOf = null;
 function strip() {
-  const { specimens } = sets[state.set];
+  const { specimens } = state.set;
   const box = $("#strip .tiles");
   if (stripOf !== state.set) {
     stripOf = state.set;
-    $("#strip").scrollTop = 0;
+    STRIP.scrollTop = 0;
+    for (const tile of box.children) unwatch(STRIP, tile.firstChild);
     box.replaceChildren(
       ...specimens.map((s) => {
         const tile = make("button", { className: "tile" }, make("canvas"), make("span", { className: "line" }, make("span"), make("span")));
         tile.addEventListener("click", () => choose(s));
+        watch(STRIP, tile.firstChild, s);
         return tile;
       }),
     );
   }
+  // Read once: after each caption it would have to be laid out anew.
+  const room = captionRoom();
   specimens.forEach((s, i) => {
     const tile = box.children[i];
     tile.setAttribute("aria-selected", String(s === current()));
-    caption(s, tile);
-    paintTile(s, tile.firstChild);
+    caption(s, tile, room);
   });
-  reveal($("#strip"), box.children, current().index);
+  reveal(STRIP, specimens.length, boxes(STRIP, box.children), current().index);
 }
 
 // Pointer and keys -----------------------------------------------------------------------
 
 let holds = 0;
 function press(e) {
+  if (!current()) return;
   const [x, y] = [e.offsetX, e.offsetY];
   // What is typed belongs to the point that was in hand until now.
   if (document.activeElement !== CANVAS) document.activeElement?.blur();
@@ -388,13 +495,14 @@ function press(e) {
 }
 
 function move(e) {
+  if (!current()) return;
   const [x, y] = [e.offsetX, e.offsetY];
   const { held } = hand;
   hand.pointer = [x, y];
   if (!held) {
     const found = under(x, y);
     hand.over = found?.landmark ?? null;
-    CANVAS.style.cursor = found ? "move" : hand.tool === "landmark" && target() !== null ? "crosshair" : "default";
+    cursor(found);
     return draw();
   }
   if (!held.moved && Math.hypot(x - held.from[0], y - held.from[1]) < 4) return;
@@ -436,13 +544,13 @@ async function release(e) {
     p = await pick(s, was.frame, [e.offsetX, e.offsetY]).catch(report);
   } else {
     const place = onPicture(e.offsetX, e.offsetY);
-    if (place.every((v, k) => v >= 0 && v <= data.picture[k])) p = place;
+    if (!s.picture || place.every((v, k) => v >= 0 && v <= s.picture[k])) p = place;
   }
   if (!p || s !== current() || now !== turnOf) return;
   // An earlier click may have been answered meanwhile.
   hand.landmark = s.landmarks[i] ? target() ?? i : i;
   put({ s, landmark: hand.landmark }, p);
-  reveal(LIST, LIST.children, hand.landmark);
+  showRow(hand.landmark);
 }
 function letGo() {
   hand.held = null;
@@ -450,6 +558,7 @@ function letGo() {
 }
 
 function zoomAt(x, y, factor) {
+  if (!current()) return;
   if (is3d()) {
     const before = solid.zoom;
     solid.zoom = Math.min(40, Math.max(0.2, before * factor));
@@ -458,7 +567,9 @@ function zoomAt(x, y, factor) {
     solid.pan = solid.pan.map((v, k) => from[k] - ((from[k] - v) * solid.zoom) / before);
   } else {
     const p = onPicture(x, y);
-    flat.zoom = Math.min(32, Math.max(0.1, flat.zoom * factor));
+    const { whole } = flat;
+    const [least, most] = current().picture ? [Math.min(0.1, whole / 4), Math.max(32, 8 * whole)] : [whole / 10, whole * 40];
+    flat.zoom = Math.min(most, Math.max(least, flat.zoom * factor));
     flat.at = [x - p[0] * flat.zoom, y - p[1] * flat.zoom];
     flat.fitted = false;
   }
@@ -468,7 +579,7 @@ function zoomAt(x, y, factor) {
 const STEPS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
 export function key(e) {
   // The pointer has something else in hand by now.
-  if (hand.held) return;
+  if (hand.held || !current()) return;
   const step = STEPS[e.key];
   const spot = spotInHand();
   const p = at(spot);
@@ -483,7 +594,7 @@ export function key(e) {
       const from = going?.at ?? inFrame(frame, spot.s, p);
       aimAt({ spot, frame, at: from.map((v, k) => v + by[k]), kind });
     } else {
-      put(spot, p.map((v, k) => v + by[k]), kind);
+      put(spot, p.map((v, k) => v + by[k] * spot.s.step), kind);
     }
   } else if (e.key === "Delete" || e.key === "Backspace") {
     remove();
@@ -493,19 +604,19 @@ export function key(e) {
   }
 }
 
-/** To the next or previous specimen. */
+/** To the next or previous specimen, if there is one. */
 export function leaf(by) {
-  const { specimens } = sets[state.set];
-  choose(specimens[(current().index + by + specimens.length) % specimens.length]);
+  const next = state.set.specimens[current().index + by];
+  if (next) choose(next);
 }
 
 // -----------------------------------------------------------------------------------------
 
 export function start() {
-  makeCurves();
   onPaint(foot);
   for (const button of $$("#tools [data-tool]")) button.addEventListener("click", () => setTool(button.dataset.tool));
   $("#erase").addEventListener("click", remove);
+  LIST.addEventListener("scroll", () => current() && fill());
   for (const box of $$("#shown input")) {
     box.addEventListener("change", () => {
       show[box.dataset.show] = box.checked;
@@ -530,7 +641,7 @@ export function start() {
   zoomText = stepper($("#zoom"), "배율", (by) => zoomAt(...middle(), 1.25 ** by));
   $("#fit").addEventListener("click", () => {
     if (is3d()) Object.assign(solid, { rotation: turn(0, 0), zoom: 1, pan: [0, 0] });
-    else flat.fitted = true;
+    else fitAgain();
     draw();
   });
   CANVAS.addEventListener("pointerdown", press);
@@ -542,7 +653,6 @@ export function start() {
     hand.pointer = hand.over = null;
     draw();
   });
-  CANVAS.addEventListener("contextmenu", (e) => e.preventDefault());
   CANVAS.addEventListener(
     "wheel",
     (e) => {
@@ -555,46 +665,50 @@ export function start() {
   );
 }
 
+let curvesFor = null;
 /** For another specimen: with the first landmark that is missing in hand, if one is. */
 export function refresh() {
   const s = current();
   forget();
   Object.assign(hand, { held: null, over: null, point: 0 });
   why = "";
+  PAGE.classList.toggle("without", !s);
+  if (!s) return;
+  if (curvesFor !== s.set) {
+    curvesFor = s.set;
+    makeCurves(s.set);
+  }
+  // Another one lies elsewhere on its picture.
+  fitAgain();
   if (hand.landmark >= s.landmarks.length) hand.landmark = 0;
   const missing = s.landmarks.findIndex((p, i) => !p && !s.absent[i]);
   if (missing >= 0) hand.landmark = missing;
   strip();
   page();
-  reveal(LIST, LIST.children, hand.landmark);
+  // An import can end while somebody types: that was meant for the point before.
+  if (fields.some((f) => f.input === document.activeElement)) document.activeElement.blur();
+  showRow(hand.landmark);
 }
 
 export function changed(what, s) {
-  if (PAGE.hidden) return;
+  if (PAGE.hidden || what === "library") return;
   if (what === "chosen") return refresh();
-  if (what === "repaint") {
-    for (const s of sets[state.set].specimens) paintTile(s, $("#strip .tiles").children[s.index].firstChild);
-    return draw();
+  repaint(s);
+  if (!current()) return;
+  if (what !== "specimen") {
+    if (!s || s === current()) draw();
+    return;
   }
   if (s === current()) page();
-  if (s.set !== state.set) return;
-  const tile = $("#strip .tiles").children[s.index];
-  caption(s, tile);
-  if (s.photograph === false) paintTile(s, tile.firstChild);
-}
-export function pictureArrived(photo) {
-  if (PAGE.hidden) return;
-  if (current().photo === photo) draw();
-  const tile = state.set === "photos" ? $("#strip .tiles").children[photo] : null;
-  if (tile) paintTile(data.photos[photo], tile.firstChild);
+  if (s.set === stripOf) caption(s, $("#strip .tiles").children[s.index], captionRoom());
 }
 export function resized() {
+  if (!current()) return;
   // The old places in the lists would cut an item in two.
-  LIST.scrollTop = $("#strip").scrollTop = 0;
+  LIST.scrollTop = STRIP.scrollTop = 0;
   strip();
-  list();
-  reveal(LIST, LIST.children, hand.landmark);
-  draw();
+  page();
+  showRow(hand.landmark);
 }
 /** For the self-test. */
 export const inside = { frames, solid, flat, onScreen, inFrame, isHidden };

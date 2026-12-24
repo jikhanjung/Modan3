@@ -1,31 +1,36 @@
 //! GUI prototype with egui (devlog P01, docs/design.md).
-//! Usage: modan3-proto-egui [mesh.obj] [--theme dark|light] [--self-test DIR]
-//! For pictures of the window also: [--size WxH] [--screen NAME] [--shot FILE]
+//! Usage: modan3-proto-egui [FILE] [--theme dark|light] [--self-test DIR]
+//! FILE is a Modan2 library (Modan2.db) to import, or a model (OBJ) to look at. Without one the
+//! library that was imported last is there again.
+//! For pictures of the window also: [--size WxH] [--screen NAME[:SPECIMEN]] [--set N] [--shot FILE]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod draw;
 mod landmarks;
 mod library;
 mod models;
+mod opening;
 mod pictures;
 mod scene;
 mod self_test;
+mod sketch;
 mod space;
 mod start;
 mod state;
+#[cfg(test)]
+mod tests;
 mod theme;
 mod widgets;
 
-#[cfg(test)]
-mod tests;
-
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use eframe::egui::{self, Align, Key, Modifiers, Rect, Role, Sense, Stroke, Ui, pos2, vec2};
-use modan3_core::error::Error;
-use modan3_core::mesh::Mesh;
+use modan3_study::{Set, Shelf};
 
 use state::{Screen, State};
 use theme::{BODY, regular, strong};
@@ -41,7 +46,11 @@ const BAR: f32 = 48.0;
 
 #[derive(Default)]
 struct Options {
-    mesh: Option<(String, Mesh)>,
+    /// Of a model that was given.
+    opened: Option<Set>,
+    /// A library that was given.
+    database: Option<PathBuf>,
+    shelf: Option<Shelf>,
     notice: Option<String>,
     theme: Option<egui::Theme>,
     size: Option<[f32; 2]>,
@@ -49,13 +58,13 @@ struct Options {
 }
 
 fn main() -> ExitCode {
-    let options = read_options(std::env::args().skip(1));
+    let options = read_options(std::env::args_os().skip(1));
     let size = options.size.unwrap_or([1440.0, 900.0]);
     let ask = options.job.is_none();
     // Taken when the window opens.
     let options = RefCell::new(Some(options));
     let opened = || options.borrow().is_none();
-    start::run(ask, opened, |wgpu_options| {
+    let code = start::run(ask, opened, |wgpu_options| {
         let native = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size(size)
@@ -85,16 +94,22 @@ fn main() -> ExitCode {
                 Ok(Box::new(App::new(&cc.egui_ctx, options, Some(models))))
             }),
         )
-    })
+    });
+    self_test::clean();
+    code
 }
 
-fn read_options(mut args: impl Iterator<Item = String>) -> Options {
+/// The names of files need not be readable as text.
+fn read_options(mut args: impl Iterator<Item = OsString>) -> Options {
     let mut options = Options::default();
     let mut screen = "library".to_owned();
+    let mut set = None;
     let mut shot = None;
+    let mut test = None;
     while let Some(arg) = args.next() {
-        let mut value = || args.next().unwrap_or_default();
-        match arg.as_str() {
+        let mut file = || args.next().unwrap_or_default();
+        let mut value = || file().to_string_lossy().into_owned();
+        match &*arg.to_string_lossy() {
             "--theme" => {
                 options.theme = Some(if value() == "light" {
                     egui::Theme::Light
@@ -107,60 +122,53 @@ fn read_options(mut args: impl Iterator<Item = String>) -> Options {
                 options.size = numbers.try_into().ok();
             }
             "--screen" => screen = value(),
-            "--shot" => shot = Some(value()),
-            "--self-test" => options.job = Some(self_test::Job::all(value().into())),
-            path => match open(path) {
-                Ok(mesh) => options.mesh = Some((file_name(path), mesh)),
+            "--set" => set = value().parse().ok(),
+            "--shot" => shot = Some(PathBuf::from(file())),
+            "--self-test" => test = Some(PathBuf::from(file())),
+            _ if is_database(Path::new(&arg)) => options.database = Some(arg.into()),
+            _ => match open(Path::new(&arg)) {
+                Ok(set) => options.opened = Some(set),
                 // Shown in the window: on Windows nobody sees what a program prints.
-                Err(e) => {
-                    let name = file_name(path);
-                    options.notice = Some(format!("{name} 파일을 열지 못했습니다. {e}"));
-                }
+                Err(why) => options.notice = Some(why),
             },
         }
     }
-    if let Some(file) = shot {
-        options.job = Some(self_test::Job::shot(screen, file.into()));
-    }
+    let library = options.database.is_some();
+    options.job = match (shot, test) {
+        (Some(file), _) => Some(self_test::Job::shot(screen, set, file)),
+        (None, Some(dir)) => Some(self_test::Job::all(dir, library)),
+        (None, None) => None,
+    };
+    options.shelf = match &options.job {
+        None => Shelf::usual(),
+        // Never the library that the user works with.
+        Some(_) if library => Some(Shelf::at(self_test::folder())),
+        Some(job) if job.shows_shelf() => Shelf::usual(),
+        Some(_) => None,
+    };
     options
 }
 
-fn file_name(path: &str) -> String {
-    let name = std::path::Path::new(path).file_name();
-    name.map_or(path.to_owned(), |n| n.to_string_lossy().into_owned())
+fn is_database(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("db"))
 }
 
-fn open(path: &str) -> Result<Mesh, String> {
-    use std::io::ErrorKind;
-    let bytes = std::fs::read(path).map_err(|e| match e.kind() {
-        ErrorKind::NotFound => "그런 파일이 없습니다.",
-        ErrorKind::PermissionDenied => "읽을 권한이 없습니다.",
-        ErrorKind::IsADirectory => "파일이 아니라 폴더입니다.",
-        _ => "디스크에서 읽을 수 없습니다.",
-    })?;
-    let mesh = Mesh::from_obj(&String::from_utf8_lossy(&bytes)).map_err(|e| reason(&e))?;
-    if !scene::fits(&mesh) {
-        return Err("이 시제품이 다룰 수 있는 크기를 넘습니다.".to_owned());
-    }
-    if pictures::extent(&mesh).is_none() {
-        return Err("모델의 크기가 0이거나 계산할 수 없을 만큼 큽니다.".to_owned());
-    }
-    Ok(mesh)
-}
-
-/// Why the core refused a model. It explains itself in English only.
-fn reason(e: &Error) -> String {
-    let known = |words: &str| match words {
-        w if w.contains("no faces") => "면이 하나도 없습니다.",
-        w if w.contains("finite") => "숫자가 아닌 좌표가 있습니다.",
-        w if w.contains("does not exist") => "없는 꼭짓점을 쓰는 면이 있습니다.",
-        _ => "OBJ 형식이 아닌 것 같습니다.",
-    };
-    match e {
-        Error::Parse { line, .. } => format!("{line}번째 줄이 OBJ 형식에 맞지 않습니다."),
-        Error::Invalid(words) => known(words).to_owned(),
-        _ => known("").to_owned(),
-    }
+/// A model as a set with one specimen, or for the user why not.
+fn open(path: &Path) -> Result<Set, String> {
+    let set = modan3_study::opened(path);
+    let set = set.and_then(|set| {
+        let model = set.entries.first().and_then(|e| e.model.as_ref());
+        if let Some(model) = model {
+            pictures::checked(&*model.mesh()?)?;
+        }
+        Ok(set)
+    });
+    set.map_err(|why| {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        let name = name.to_string_lossy();
+        format!("{name} 파일을 열지 못했습니다. {why}")
+    })
 }
 
 struct App {
@@ -168,9 +176,17 @@ struct App {
     pictures: pictures::Pictures,
     /// `None` only in tests without a window.
     models: Option<models::Models>,
+    sketches: sketch::Sketches,
+    import: opening::Import,
     library: library::Look,
     editor: landmarks::Look,
     space: space::Look,
+    /// How the other sets were last looked at in the library and in the space of shapes.
+    looks: HashMap<u64, (library::Look, space::Look)>,
+    /// The set to which the ones above belong. All these by [`Set::id`].
+    showing: u64,
+    /// Whether the user has done anything yet.
+    touched: bool,
     /// Why the file given at the start could not be opened.
     notice: Option<String>,
     /// Whether a text field had the keyboard when the frame began: the key that ends the typing
@@ -182,12 +198,17 @@ struct App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.show(ui);
+        self.import.show_dialog(ui.ctx(), frame);
         if let Some(mut job) = self.job.take() {
             job.step(ui.ctx(), self);
             self.job = Some(job);
         }
+    }
+
+    fn on_exit(&mut self) {
+        self.import.close();
     }
 
     /// Where the pointer happens to be must not change what is saved.
@@ -203,20 +224,29 @@ impl eframe::App for App {
 impl App {
     fn new(ctx: &egui::Context, options: Options, models: Option<models::Models>) -> Self {
         theme::install(ctx);
+        // Larger points would leave less room than the screens need, whatever the size of the
+        // window.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         ctx.set_theme(match options.theme {
             Some(theme) => theme.into(),
             None => egui::ThemePreference::System,
         });
-        let (name, mesh) = options.mesh.unzip();
-        let state = State::new(name);
-        let forms = state.study.entries.iter().map(|e| e.form).collect();
+        // Who names a model wants to see that, not what was imported some other day.
+        let touched = options.opened.is_some();
+        let state = State::new(options.opened);
+        let ids = state.sets.iter().map(|s| s.id).collect();
         Self {
-            pictures: pictures::Pictures::new(ctx, forms, mesh),
-            state,
+            pictures: pictures::Pictures::new(ctx, ids),
             models,
-            library: library::Look::default(),
+            sketches: sketch::Sketches::default(),
+            import: opening::Import::new(ctx, options.shelf, options.database),
+            library: library::Look::new(state.set()),
             editor: landmarks::Look::default(),
-            space: space::Look::default(),
+            space: space::Look::new(state.set()),
+            looks: HashMap::new(),
+            showing: state.set().id,
+            touched,
+            state,
             notice: options.notice,
             typing: false,
             seen: HashMap::new(),
@@ -229,8 +259,10 @@ impl App {
         self.pictures.collect();
         self.seen.clear();
         self.typing = widgets::typing(ui.ctx());
-        self.space.follow(self.state.sets[state::PHOTOS].selected);
+        self.arrive(ui);
         self.shortcuts(ui);
+        self.follow_set();
+        self.space.follow(self.state.selected());
         let all = ui.max_rect();
         ui.painter().rect_filled(all, 0.0, t.ground);
         let (bar, mut rest) = all.split_top_bottom_at_y(all.top() + BAR);
@@ -246,6 +278,55 @@ impl App {
             Screen::Library => widgets::pane(ui, rest, "library", |ui| self.library(ui, rest)),
             Screen::Landmarks => widgets::pane(ui, rest, "editor", |ui| self.editor(ui, rest)),
             Screen::Space => widgets::pane(ui, rest, "space", |ui| self.space(ui, rest)),
+        }
+        if self.state.screen != Screen::Landmarks {
+            self.editor.refused = None;
+        }
+        self.pictures.settle();
+        if let Some(models) = &mut self.models {
+            models.settle(&self.pictures.solids().collect());
+        }
+    }
+
+    /// Takes over the sets of a library as soon as it is read.
+    fn arrive(&mut self, ui: &Ui) {
+        use egui::Event;
+        self.touched |= ui.input(|i| {
+            let done = |e: &Event| {
+                matches!(
+                    e,
+                    Event::PointerButton { .. } | Event::Key { .. } | Event::Text(_)
+                )
+            };
+            i.events.iter().any(done)
+        });
+        let Some((sets, asked)) = self.import.collect(ui.ctx()) else {
+            return;
+        };
+        self.state.import(sets, asked || !self.touched);
+        let alive: HashSet<u64> = self.state.sets.iter().map(|s| s.id).collect();
+        self.sketches.keep(&alive);
+        self.looks.retain(|id, _| alive.contains(id));
+        if let Some(models) = &mut self.models {
+            models.keep(&alive);
+        }
+        self.pictures.keep(alive);
+    }
+
+    /// Every set is looked at in its own way: call when another one may have been chosen.
+    fn follow_set(&mut self) {
+        let set = self.state.set();
+        if set.id == self.showing {
+            return;
+        }
+        let known = self.looks.remove(&set.id);
+        let (library, space) =
+            known.unwrap_or_else(|| (library::Look::new(set), space::Look::new(set)));
+        let before = std::mem::replace(&mut self.showing, set.id);
+        let library = std::mem::replace(&mut self.library, library);
+        let space = std::mem::replace(&mut self.space, space);
+        if self.state.sets.iter().any(|s| s.id == before) {
+            self.looks.insert(before, (library, space));
         }
     }
 
@@ -355,6 +436,17 @@ fn side_panel(ui: &Ui, rect: Rect, left: bool) {
 /// An explanation, broken into as many lines as it needs, all of about the same length so that no
 /// word stands alone in the last one. Returns its height.
 fn note(ui: &Ui, at: egui::Pos2, width: f32, words: &str, color: egui::Color32) -> f32 {
+    let lines = note_lines(ui, width, words, color);
+    let height = lines.size().y;
+    ui.painter().galley(at, lines, color);
+    height
+}
+
+fn note_height(ui: &Ui, width: f32, words: &str) -> f32 {
+    note_lines(ui, width, words, egui::Color32::WHITE).size().y
+}
+
+fn note_lines(ui: &Ui, width: f32, words: &str, color: egui::Color32) -> Arc<egui::Galley> {
     let lay = |width: f32| {
         let mut job = egui::text::LayoutJob::simple(words.to_owned(), regular(BODY), color, width);
         for section in &mut job.sections {
@@ -373,7 +465,5 @@ fn note(ui: &Ui, at: egui::Pos2, width: f32, words: &str, color: egui::Color32) 
         best = next;
         narrower -= 8.0;
     }
-    let height = best.size().y;
-    ui.painter().galley(at, best, color);
-    height
+    best
 }

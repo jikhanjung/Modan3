@@ -3,12 +3,9 @@
 use eframe::egui::epaint::{Mesh, RectShape, Vertex};
 use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, TextureId, Vec2, pos2, vec2};
 use modan3_core::warp::Grid;
-use modan3_demo::{EDGES, LANDMARK_NAMES, Study, around, points, strokes};
+use modan3_study::{GROUPS, Region, Set};
 
 use crate::theme::{CURVE_ON_MOUNT, DARK_ON_MOUNT, LANDMARK_ON_MOUNT, MOUNT, Theme};
-
-/// Squares of the deformation grid across a shape.
-pub const SQUARES: usize = 16;
 
 /// From data to the window: one scale for both directions.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,9 +19,12 @@ pub struct Map {
 
 impl Map {
     /// The largest that shows the box between two corners within `rect`, in its middle.
-    pub fn fit(low: [f64; 2], high: [f64; 2], rect: Rect, down: f64) -> Self {
-        let size = [high[0] - low[0], high[1] - low[1]];
-        let scale = (f64::from(rect.width()) / size[0]).min(f64::from(rect.height()) / size[1]);
+    pub fn fit([low, high]: Region, rect: Rect, down: f64) -> Self {
+        let room = [rect.width(), rect.height()].map(f64::from);
+        let scale = [0, 1].map(|k| room[k] / (high[k] - low[k]));
+        let scale = scale[0].min(scale[1]);
+        // A single point has no size.
+        let scale = if scale.is_normal() { scale } else { 1.0 };
         let middle = [(low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0];
         let origin = rect.center()
             - vec2(
@@ -84,17 +84,18 @@ pub fn crosses(rect: Rect, a: Pos2, b: Pos2) -> bool {
     from <= to
 }
 
-/// A picture with rounded corners.
+/// All of a picture, filling `rect`, with rounded corners.
 pub fn image(p: &Painter, rect: Rect, radius: f32, texture: TextureId) {
-    image_part(p, rect, radius, texture, 1.0);
+    image_part(p, rect, radius, texture, rect.height() / rect.width());
 }
 
-/// Only the middle `share` of its height.
-pub fn image_part(p: &Painter, rect: Rect, radius: f32, texture: TextureId, share: f32) {
-    let top = 0.5 - 0.5 * share;
-    let whole = Rect::from_min_max(pos2(0.0, top), pos2(1.0, 1.0 - top));
+/// As much of its middle as fills `rect`. `tall` is its height for its width.
+pub fn image_part(p: &Painter, rect: Rect, radius: f32, texture: TextureId, tall: f32) {
+    let wanted = rect.height() / rect.width();
+    let share = vec2((tall / wanted).min(1.0), (wanted / tall).min(1.0));
+    let part = Rect::from_center_size(pos2(0.5, 0.5), share);
     let shape = RectShape::filled(rect, radius, Color32::WHITE);
-    p.add(shape.with_texture(texture, whole));
+    p.add(shape.with_texture(texture, part));
 }
 
 /// A smooth line through points (Catmull-Rom). Curves and grids are known by few points, and
@@ -130,15 +131,39 @@ pub fn smooth(points: &[Pos2], closed: bool) -> Vec<Pos2> {
     out
 }
 
-/// Lines between landmarks and along the curves of a whole configuration.
-pub fn figure(p: &Painter, at: &[Pos2], wire: Stroke, curve: Stroke) {
-    for (i, stroke) in strokes().iter().enumerate() {
+/// The landmarks that no line leads to. None if there are so many that they would hide the lines.
+pub fn single(set: &Set) -> Vec<usize> {
+    let mut loose = vec![true; set.landmarks.len()];
+    for end in set.edges.iter().flatten() {
+        loose[*end] = false;
+    }
+    let single: Vec<usize> = (0..loose.len()).filter(|m| loose[*m]).collect();
+    if !set.edges.is_empty() && 2 * single.len() > loose.len() {
+        return Vec::new();
+    }
+    single
+}
+
+/// Lines between landmarks and along the curves of a whole configuration, and points for the
+/// landmarks that stand alone.
+pub fn figure(p: &Painter, set: &Set, at: &[Pos2], wire: Stroke, curve: Stroke) {
+    for (i, stroke) in set.strokes().iter().enumerate() {
         let points: Vec<Pos2> = stroke.iter().map(|k| at[*k]).collect();
-        if i < EDGES.len() {
+        if i < set.edges.len() {
             p.line(points, wire);
         } else {
             p.line(smooth(&points, false), curve);
         }
+    }
+    // Without any lines the points are all there is of the shape.
+    let factor = if set.edges.is_empty() {
+        1.8 * crowded(set.landmarks.len())
+    } else {
+        0.9
+    };
+    let radius = (factor * wire.width).max(1.0);
+    for m in single(set) {
+        p.circle_filled(at[m], radius, wire.color);
     }
 }
 
@@ -147,14 +172,16 @@ pub fn figure(p: &Painter, at: &[Pos2], wire: Stroke, curve: Stroke) {
 /// lines between the pairs of landmarks that `wanted` accepts.
 pub fn wireframe(
     p: &Painter,
+    edges: &[[usize; 2]],
     at: &[Option<Pos2>],
     width: f32,
     gap: f32,
     wanted: impl Fn([usize; 2]) -> bool,
 ) {
     let end = |i: usize| at.get(i).copied().flatten();
-    let lines: Vec<[Pos2; 2]> = EDGES
-        .into_iter()
+    let lines: Vec<[Pos2; 2]> = edges
+        .iter()
+        .copied()
         .filter(|e| wanted(*e))
         .filter_map(|[a, b]| {
             let (a, b) = (end(a)?, end(b)?);
@@ -185,8 +212,18 @@ pub fn curve_on_mount(p: &Painter, points: &[Pos2], closed: bool, width: f32) {
 
 /// A placed landmark, or a semi-landmark, on a specimen.
 pub fn dot(p: &Painter, at: Pos2, radius: f32, color: Color32) {
-    p.circle_filled(at, radius + 1.25, Color32::WHITE);
-    p.circle_filled(at, radius, color);
+    small_dot(p, at, radius, color, 1.0);
+}
+
+/// The same, smaller by a factor from [`crowded`].
+pub fn small_dot(p: &Painter, at: Pos2, radius: f32, color: Color32, factor: f32) {
+    p.circle_filled(at, factor * (radius + 1.25), Color32::WHITE);
+    p.circle_filled(at, factor * radius, color);
+}
+
+/// How much smaller landmarks are drawn if there are so many that they would run together.
+pub fn crowded(count: usize) -> f32 {
+    (60.0 / count.max(1) as f32).sqrt().clamp(0.4, 1.0)
 }
 
 /// Where a landmark is missing on a specimen: a broken ring.
@@ -209,16 +246,21 @@ pub fn empty_ring(p: &Painter, at: Pos2, color: Color32) {
     p.circle_stroke(at, 4.25, Stroke::new(1.5, color));
 }
 
-/// The sign of a group: its place in the order decides both form and colour.
-pub fn marker(p: &Painter, group: usize, at: Pos2, r: f32, t: &Theme, rim: Color32) {
-    let fill = t.groups[group.min(5)];
+/// The sign of a group: its place in the order decides both form and colour. Those that share
+/// the rest, and specimens of no group, have a small grey disc.
+pub fn marker(p: &Painter, sign: Option<usize>, at: Pos2, r: f32, t: &Theme, rim: Color32) {
+    let Some(sign) = sign else {
+        p.circle(at, 0.8 * r, t.quiet, Stroke::new(1.0, rim));
+        return;
+    };
+    let fill = group_color(t, Some(sign));
     let stroke = Stroke::new(1.0, rim);
     // Sizes that look the same, not that measure the same.
     let polygon = |points: &[(f32, f32)], k: f32| {
         let points = points.iter().map(|(x, y)| at + k * r * vec2(*x, *y));
         p.add(Shape::convex_polygon(points.collect(), fill, stroke));
     };
-    match group {
+    match sign {
         0 => {
             p.circle(at, r, fill, stroke);
         }
@@ -234,9 +276,18 @@ pub fn marker(p: &Painter, group: usize, at: Pos2, r: f32, t: &Theme, rim: Color
     }
 }
 
+pub fn group_color(t: &Theme, sign: Option<usize>) -> Color32 {
+    sign.map_or(t.quiet, |s| t.groups[s.min(GROUPS - 1)])
+}
+
 /// Squared paper that was bent, on the ground of a specimen. Cells that have become smaller are
 /// darker, the more the smaller; those that are folded over have no size and stay empty.
 pub fn grid(p: &Painter, grid: &Grid, map: &Map, line: Stroke, shaded: bool) {
+    // Of a line thinner than a pixel egui makes two strips. Where their common edge ran exactly
+    // along the pixels it came out several times as bright (seen with Mesa's llvmpipe).
+    let pixel = 1.0 / p.pixels_per_point();
+    let fainter = (line.width / pixel).min(1.0);
+    let line = Stroke::new(line.width.max(pixel), line.color.gamma_multiply(fainter));
     let at = map.all(&grid.nodes);
     let [across, down] = grid.cells;
     let mut cells = Mesh::default();
@@ -287,52 +338,9 @@ pub fn bent_picture(p: &Painter, grid: &Grid, map: &Map, texture: TextureId, tin
     p.add(Shape::mesh(mesh));
 }
 
-/// A specimen by its landmarks, its curves and the grid that takes the mean to it: in place of a
-/// photograph, or to show how it differs from the mean. `shape` is a whole configuration in any
-/// units; with landmarks missing there is no grid.
-pub fn drawing(p: &Painter, study: &Study, shape: &[Option<[f64; 2]>], rect: Rect) {
-    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
-    let placed: Vec<[f64; 2]> = shape.iter().copied().flatten().collect();
-    if placed.len() < 2 {
-        return;
-    }
-    let whole = (placed.len() == study.mean.len()).then(|| {
-        let mut bent = study.grid(&placed, SQUARES);
-        // Compared with the mean at the size of the specimen.
-        let larger = points(&placed).centroid_size() / points(&study.mean).centroid_size();
-        bent.area.iter_mut().for_each(|a| *a /= larger * larger);
-        bent
-    });
-    let (low, high) = match &whole {
-        Some(bent) => around(&bent.nodes, 0.0),
-        None => around(&placed, 0.15),
-    };
-    let map = Map::fit(low, high, rect.shrink(0.03 * rect.width()), 1.0);
-    let at: Vec<Option<Pos2>> = shape.iter().map(|s| s.map(|s| map.to(s))).collect();
-    // Lines as heavy as the drawing is large.
-    let k = (map.scale * points(&placed).centroid_size() / 300.0) as f32;
-    let k = k.clamp(0.6, 1.4);
-    let tiny = rect.width() < 48.0;
-    if let Some(bent) = whole.filter(|_| !tiny) {
-        let line = Stroke::new(k.min(1.0), Color32::from_white_alpha(89));
-        grid(&p, &bent, &map, line, true);
-    }
-    for curve in curves(&at) {
-        curve_on_mount(&p, &curve, false, 1.75 * k);
-    }
-    wireframe(&p, &at, 1.4 * k, 0.0, |_| true);
-    for at in at[..LANDMARK_NAMES.len()]
-        .iter()
-        .flatten()
-        .filter(|_| !tiny)
-    {
-        dot(&p, *at, 2.5 * k, LANDMARK_ON_MOUNT);
-    }
-}
-
 /// The curves of a configuration, without points that are missing.
-pub fn curves(at: &[Option<Pos2>]) -> Vec<Vec<Pos2>> {
-    let curves = strokes().into_iter().skip(EDGES.len());
+pub fn curves(set: &Set, at: &[Option<Pos2>]) -> Vec<Vec<Pos2>> {
+    let curves = set.strokes().into_iter().skip(set.edges.len());
     curves
         .map(|c| c.iter().filter_map(|k| *at.get(*k)?).collect())
         .collect()

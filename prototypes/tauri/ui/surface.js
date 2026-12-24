@@ -2,7 +2,7 @@
 // one hidden canvas and copied from there, so that marks, lines and numbers are drawn by the
 // same code on photographs and on scans.
 
-import { invoke, report, tell } from "./state.js";
+import { ask, known, report, tell, trouble } from "./state.js";
 
 const MESH = [
   `#version 300 es
@@ -60,12 +60,15 @@ void main() { result = texture(picture, at); }`,
 let gl;
 /** Between a reset of the graphics driver and the new start. */
 let lost = false;
+/** How often WebGL has started. */
+export let starts = 0;
 let meshProgram;
 let sheetProgram;
 let probe;
 let textures;
-/** Meshes on the graphics card, or "waiting" or "failed". */
+/** The models of specimens on the graphics card, or the promise of one. */
 const meshes = new Map();
+const MESHES = 3;
 const uniforms = {};
 
 function start() {
@@ -90,8 +93,9 @@ function start() {
 }
 
 function prepare() {
+  starts++;
   probe = null;
-  textures = new WeakMap();
+  textures = new Map();
   meshProgram = program(MESH);
   sheetProgram = program(SHEET);
   for (const name of ["rotation", "scale", "shift", "measure"]) uniforms[name] = gl.getUniformLocation(meshProgram, name);
@@ -110,12 +114,17 @@ function program(sources) {
   return made;
 }
 
-let told = "";
-/** Reports what fails at every painting only once. */
-export function trouble(error) {
-  if (told === String(error)) return;
-  told = String(error);
-  report(error);
+let told = false;
+/** Whether there is WebGL. That there is none is said once. */
+export function usable() {
+  try {
+    start();
+    return true;
+  } catch (e) {
+    if (!told) report(e);
+    told = true;
+    return false;
+  }
 }
 
 export function renderer() {
@@ -136,34 +145,55 @@ function area(width, height) {
 
 // Meshes --------------------------------------------------------------------
 
-/** Whether a scan can be painted now. If not it is loaded, and everything painted again. */
-export function ready(scan) {
-  if (lost) return false;
-  if (!meshes.has(scan)) {
-    meshes.set(scan, "waiting");
-    loadMesh(scan).then(
-      (mesh) => meshes.set(scan, mesh),
-      (e) => {
-        meshes.set(scan, "failed");
-        trouble(e);
-      },
-    ).then(() => tell("repaint"));
+/** Whether the model of a specimen can be painted now. If not it is loaded, and everything
+ *  with the specimen painted again. */
+export function ready(s) {
+  if (!s.model || !usable() || lost) return false;
+  const kept = meshes.get(s);
+  if (kept?.array) {
+    // The last ones used stay longest.
+    meshes.delete(s);
+    meshes.set(s, kept);
+    return true;
   }
-  return Boolean(meshes.get(scan).array);
+  if (!kept && known(s.set)) {
+    const coming = load(s);
+    meshes.set(s, coming);
+    coming
+      .then(
+        (mesh) => {
+          meshes.set(s, mesh);
+          const old = [...meshes].filter(([, m]) => m.array).slice(0, -MESHES);
+          for (const [other, mesh] of old) {
+            free(mesh);
+            meshes.delete(other);
+          }
+        },
+        (e) => {
+          meshes.delete(s);
+          trouble(s, "model", e);
+        },
+      )
+      .then(() => tell("picture", s));
+  }
+  return false;
 }
-export const failed = (scan) => meshes.get(scan) === "failed";
 
-/** See Api::mesh in src/lib.rs. */
-async function loadMesh(scan) {
-  start();
-  const bytes = await invoke("mesh", { scan });
+/** See Scan::bytes in src/scan.rs. */
+async function load(s) {
+  const bytes = await ask("mesh", s.set, { specimen: s.index });
   const [vertices, indices] = new Uint32Array(bytes, 0, 2);
-  const mesh = { array: gl.createVertexArray(), count: indices };
+  const [x, y, z, radius] = new Float64Array(bytes, 8, 4);
+  s.ball = { centre: [x, y, z], radius };
+  // It is taken from the landmarks, but there were none.
+  if (!s.analysedAs.some(Boolean)) s.step = 10 ** Math.round(Math.log10((2 * radius) / 1000));
+  s.triangles = indices / 3;
+  const mesh = { array: gl.createVertexArray(), count: indices, buffers: [gl.createBuffer(), gl.createBuffer()] };
   gl.bindVertexArray(mesh.array);
-  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-  gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(bytes, 8, 28 * vertices), gl.STATIC_DRAW);
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
-  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(bytes, 8 + 28 * vertices, 4 * indices), gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffers[0]);
+  gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(bytes, 40, 28 * vertices), gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.buffers[1]);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(bytes, 40 + 28 * vertices, 4 * indices), gl.STATIC_DRAW);
   for (const [i, size] of [[0, 3], [1, 3], [2, 1]]) {
     gl.enableVertexAttribArray(i);
     gl.vertexAttribPointer(i, size, gl.FLOAT, false, 28, 12 * i);
@@ -171,6 +201,37 @@ async function loadMesh(scan) {
   gl.bindVertexArray(null);
   return mesh;
 }
+function free({ array, buffers }) {
+  gl.deleteVertexArray(array);
+  for (const buffer of buffers) gl.deleteBuffer(buffer);
+}
+
+/** The model of a specimen from the front as a canvas of its own, without keeping the model. */
+export async function snapshot(s, width, height) {
+  const kept = await meshes.get(s);
+  const mesh = kept ?? (await load(s));
+  const canvas = Object.assign(document.createElement("canvas"), { width, height });
+  if (!lost) paint(canvas.getContext("2d"), 0, 0, mesh, new Camera(turn(0, 0), 0.47 * height, width, height), 1);
+  if (!kept) free(mesh);
+  return canvas;
+}
+
+/** Centre and radius of a specimen in space: of its model, or else of its landmarks. */
+export function ball(s) {
+  if (s.ball) return s.ball;
+  const all = s.landmarks.filter(Boolean);
+  if (!all.length) return { centre: [0, 0, 0], radius: 1 };
+  const centre = [0, 1, 2].map((k) => (Math.min(...all.map((p) => p[k])) + Math.max(...all.map((p) => p[k]))) / 2);
+  const radius = Math.max(...all.map((p) => Math.hypot(...p.map((v, k) => v - centre[k])))) || 1;
+  // It must not change while a landmark is moved.
+  if (!s.model) s.ball = { centre, radius };
+  return { centre, radius };
+}
+/** A place on a specimen where its model is drawn: centred, with the radius 1. */
+export const normal = (s, p) => {
+  const { centre, radius } = ball(s);
+  return p.map((v, k) => (v - centre[k]) / radius);
+};
 
 /** Looks along z at a mesh of radius 1; `scale` is that radius in CSS pixels. */
 export class Camera {
@@ -184,14 +245,17 @@ export class Camera {
     return [this.width / 2 + this.pan[0] + x * this.scale, this.height / 2 + this.pan[1] - y * this.scale, z];
   }
   ray(x, y) {
+    return { origin: this.place(x, y, 5), direction: unrotate(this.rotation, [0, 0, -1]) };
+  }
+  /** The place that `project` takes there. */
+  place(x, y, z) {
     const u = (x - this.width / 2 - this.pan[0]) / this.scale;
     const v = (this.height / 2 + this.pan[1] - y) / this.scale;
-    return { origin: unrotate(this.rotation, [u, v, 5]), direction: unrotate(this.rotation, [0, 0, -1]) };
+    return unrotate(this.rotation, [u, v, z]);
   }
 }
 
-function drawMesh(scan, camera, measure) {
-  const { array, count } = meshes.get(scan);
+function drawMesh({ array, count }, camera, measure) {
   const { rotation, scale, width, height, pan } = camera;
   gl.useProgram(meshProgram);
   gl.uniformMatrix3fv(uniforms.rotation, false, rotation);
@@ -204,17 +268,18 @@ function drawMesh(scan, camera, measure) {
   gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, 0);
 }
 
-/** Paints a scan at a place of a 2D canvas. */
-export function paintMesh(g, x, y, scan, camera) {
-  const [w, h] = [camera.width, camera.height].map((v) => Math.round(v * devicePixelRatio));
+function paint(g, x, y, mesh, camera, times) {
+  const [w, h] = [camera.width, camera.height].map((v) => Math.round(v * times));
   area(w, h);
-  drawMesh(scan, camera, false);
+  drawMesh(mesh, camera, false);
   g.drawImage(gl.canvas, 0, 0, w, h, x, y, camera.width, camera.height);
 }
+/** Paints the model of a specimen that is `ready` at a place of a 2D canvas. */
+export const paintMesh = (g, x, y, s, camera) => paint(g, x, y, meshes.get(s), camera, devicePixelRatio);
 
 const PROBE = 256;
 /** Which places, given as `Camera.project` returns them, lie behind the surface. */
-export function behind(scan, camera, places) {
+export function behind(s, camera, places) {
   if (!probe) {
     probe = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, probe);
@@ -228,7 +293,7 @@ export function behind(scan, camera, places) {
   gl.viewport(0, 0, PROBE, PROBE);
   gl.clearColor(1, 1, 1, 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-  drawMesh(scan, camera, true);
+  drawMesh(meshes.get(s), camera, true);
   const pixels = new Uint8Array(4 * PROBE * PROBE);
   gl.readPixels(0, 0, PROBE, PROBE, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -249,6 +314,7 @@ export function behind(scan, camera, places) {
 
 // Photographs -----------------------------------------------------------------
 
+const TEXTURES = 2;
 /** Paints a picture whose corners lie on the nodes of a grid (Lattice in src/lib.rs). */
 export function paintSheet(g, picture, { cells: [across, down], nodes }, to) {
   start();
@@ -263,6 +329,10 @@ export function paintSheet(g, picture, { cells: [across, down], nodes }, to) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     textures.set(picture, texture);
+    for (const [old, texture] of [...textures].slice(0, -TEXTURES)) {
+      gl.deleteTexture(texture);
+      textures.delete(old);
+    }
   }
   const corners = [];
   for (let j = 0; j < down; j++) {

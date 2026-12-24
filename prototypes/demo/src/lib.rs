@@ -9,9 +9,6 @@ use std::collections::HashMap;
 use modan3_core::mesh::Mesh;
 use modan3_core::shape::Points;
 
-mod study;
-pub use study::{At, CURVES, Entry, Kind, PICTURE, Study, around, strokes};
-
 /// What differs between specimens.
 #[derive(Debug, Clone, Copy)]
 pub struct Form {
