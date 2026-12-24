@@ -89,7 +89,8 @@ export async function run(show) {
     const landmarks = data.photos[0].landmarks;
     const seen = () => landmarks.filter((p) => count(canvas, red, plate.onScreen(p), 4) > 20).length;
     await until(() => photograph(0) && count(canvas, bright) > 50000 && seen() === 18, "the photograph with its landmarks");
-    check(canvas.width > 500 && canvas.height > 500, `canvas ${canvas.width}x${canvas.height}`);
+    // The screen of GitHub's Windows machines is 1024 x 768. An unsized canvas has 300 x 150.
+    check(canvas.width > 400 && canvas.height > 400, `canvas ${canvas.width}x${canvas.height}`);
     check(count($("#loupe"), (r, g, b, a) => a > 0) > 10000, "loupe");
     const at = landmarks.map(plate.onScreen);
     const layer = (key, places) => {
