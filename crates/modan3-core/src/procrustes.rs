@@ -85,10 +85,20 @@ fn mean_shape(shapes: &[Points]) -> Result<Points> {
     Points::new(shapes[0].dim(), sum)?.centred_unit()
 }
 
+/// The rotation of [`gpa`] that takes one configuration in space as closely as possible to
+/// another, as the rows of a matrix. Position and size do not matter.
+pub fn rotation(from: &Points, to: &Points) -> Result<[[f64; 3]; 3]> {
+    if from.dim() != 3 || to.dim() != 3 || from.len() != to.len() {
+        return Err(Error::invalid(
+            "a rotation in space needs the same 3D landmarks on both sides",
+        ));
+    }
+    let turn = turn_onto(&from.centred_unit()?, &to.centred_unit()?).to_rotation_matrix();
+    Ok([0, 1, 2].map(|i| [0, 1, 2].map(|j| turn[(i, j)])))
+}
+
 /// Least-squares rotation of `shape` onto `target`, never a reflection: the angle in
-/// 2D, Horn's (1987) quaternion in 3D. The usual way through an SVD failed on planar
-/// landmarks in 3D, where nalgebra 0.33 returns wrong singular vectors now and then, and
-/// needs care when a reflection fits better (Modan2 devlog 291).
+/// 2D, Horn's (1987) quaternion in 3D.
 fn rotate_onto(shape: &Points, target: &Points) -> Result<Points> {
     let pairs = || shape.iter().zip(target.iter());
     let coords = if shape.dim() == 2 {
@@ -99,25 +109,32 @@ fn rotate_onto(shape: &Points, target: &Points) -> Result<Points> {
         let rotated = shape.iter().map(|p| turn * Vector2::new(p[0], p[1]));
         rotated.flat_map(|p| [p.x, p.y]).collect()
     } else {
-        let h: Matrix3<f64> = pairs()
-            .map(|(s, t)| Matrix3::from_fn(|i, j| s[i] * t[j]))
-            .sum();
-        let (yz, zx, xy) = (h.m23 - h.m32, h.m31 - h.m13, h.m12 - h.m21);
-        let (sxy, szx, syz) = (h.m12 + h.m21, h.m31 + h.m13, h.m23 + h.m32);
-        #[rustfmt::skip]
-        let n = Matrix4::new(
-            h.m11 + h.m22 + h.m33, yz, zx, xy,
-            yz, h.m11 - h.m22 - h.m33, sxy, szx,
-            zx, sxy, h.m22 - h.m11 - h.m33, syz,
-            xy, szx, syz, h.m33 - h.m11 - h.m22,
-        );
-        let eigen = n.symmetric_eigen();
-        let q = eigen.eigenvectors.column(eigen.eigenvalues.imax());
-        let turn = UnitQuaternion::from_quaternion(Quaternion::new(q[0], q[1], q[2], q[3]));
+        let turn = turn_onto(shape, target);
         let rotated = shape.iter().map(|p| turn * Vector3::new(p[0], p[1], p[2]));
         rotated.flat_map(|p| [p.x, p.y, p.z]).collect()
     };
     Points::new(shape.dim(), coords)
+}
+
+/// The usual way through an SVD failed on planar landmarks in 3D, where nalgebra 0.33 returns
+/// wrong singular vectors now and then, and needs care when a reflection fits better (Modan2
+/// devlog 291).
+fn turn_onto(shape: &Points, target: &Points) -> UnitQuaternion<f64> {
+    let h: Matrix3<f64> = (shape.iter().zip(target.iter()))
+        .map(|(s, t)| Matrix3::from_fn(|i, j| s[i] * t[j]))
+        .sum();
+    let (yz, zx, xy) = (h.m23 - h.m32, h.m31 - h.m13, h.m12 - h.m21);
+    let (sxy, szx, syz) = (h.m12 + h.m21, h.m31 + h.m13, h.m23 + h.m32);
+    #[rustfmt::skip]
+    let n = Matrix4::new(
+        h.m11 + h.m22 + h.m33, yz, zx, xy,
+        yz, h.m11 - h.m22 - h.m33, sxy, szx,
+        zx, sxy, h.m22 - h.m11 - h.m33, syz,
+        xy, szx, syz, h.m33 - h.m11 - h.m22,
+    );
+    let eigen = n.symmetric_eigen();
+    let q = eigen.eigenvectors.column(eigen.eigenvalues.imax());
+    UnitQuaternion::from_quaternion(Quaternion::new(q[0], q[1], q[2], q[3]))
 }
 
 #[cfg(test)]
@@ -200,6 +217,37 @@ mod tests {
                 assert!(best <= distance + 1e-9, "case {case}: {best} > {distance}");
             }
         }
+    }
+
+    #[test]
+    fn a_configuration_is_turned_back_however_it_lay() {
+        let mut random = Random(17);
+        let shape = random.vec(15);
+        for case in 0..100 {
+            // With three landmarks all lie in one plane.
+            let shape = &shape[..if case % 2 == 0 { 15 } else { 9 }];
+            let there: Vec<f64> = (turn(shape, &random.rotation()).iter())
+                .map(|v| 30.0 * v + 100.0)
+                .collect();
+            let [from, to] = [&there[..], shape].map(|v| Points::new(3, v.to_vec()).unwrap());
+            let back = rotation(&from, &to).unwrap();
+            let [from, to] = [from, to].map(|p| p.centred_unit().unwrap());
+            for (p, q) in from.iter().zip(to.iter()) {
+                for (row, q) in back.iter().zip(q) {
+                    let at: f64 = row.iter().zip(p).map(|(r, p)| r * p).sum();
+                    assert!((at - q).abs() < 1e-9, "case {case}");
+                }
+            }
+        }
+        let line = |k: usize| {
+            let at = |i: usize| if i % 3 == k { (i / 3) as f64 } else { 0.0 };
+            Points::new(3, (0..9).map(at).collect()).unwrap()
+        };
+        let up = rotation(&line(0), &line(2)).unwrap();
+        assert!((up[2][0] - 1.0).abs() < 1e-9, "{up:?}");
+        let one = Points::new(3, vec![1.0; 9]).unwrap();
+        assert!(rotation(&one, &line(0)).is_err());
+        assert!(rotation(&quad(), &quad()).is_err());
     }
 
     #[test]

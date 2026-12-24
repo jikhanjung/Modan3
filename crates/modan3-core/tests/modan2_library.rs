@@ -8,7 +8,10 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use modan3_core::Error;
-use modan3_core::library::{AttachmentKind, DatasetId, LandmarkValue, Library, Source, SpecimenId};
+use modan3_core::library::{
+    AttachmentKind, DatasetId, ImportProblem, ImportReport, ImportWarning, LandmarkValue, Library,
+    Source, SpecimenId,
+};
 use tempfile::TempDir;
 
 const CONFIGURATIONS: &str = include_str!("fixtures/modan2_library_configurations.json");
@@ -27,6 +30,11 @@ fn library() -> (TempDir, Library) {
 
 fn go_on(_done: usize, _total: usize) -> ControlFlow<()> {
     ControlFlow::Continue(())
+}
+
+fn words(report: &ImportReport) -> String {
+    let all: Vec<String> = report.warnings.iter().map(|w| w.to_string()).collect();
+    all.join("\n")
 }
 
 /// A copy of the fixture, changed by some SQL.
@@ -83,10 +91,12 @@ fn everything_in_a_modan2_library_arrives() {
 
     assert_eq!((report.datasets, report.specimens), (2, 7));
     assert_eq!((report.attachments, report.analyses_left), (3, 1));
-    let warnings = report.warnings.join("\n");
+    let warnings = words(&report);
     assert_eq!(report.warnings.len(), 2, "{warnings}");
     assert!(warnings.contains("edge 4-9"), "{warnings}");
-    assert!(warnings.contains("lost.jpg"), "{warnings}");
+    assert!(warnings.contains(" / "), "{warnings}");
+    let lost = |w: &ImportWarning| matches!(&w.problem, ImportProblem::FileMissing { file, .. } if file == "lost.jpg");
+    assert!(report.warnings.iter().any(lost), "{warnings}");
 
     let flat = dataset(&library, "삼엽충");
     let read = library.dataset(flat).unwrap();
@@ -258,8 +268,36 @@ fn a_failed_import_leaves_the_library_as_it_was() {
     assert_eq!(library.datasets().unwrap().len(), 1);
 }
 
+/// Before anything is read, between two files and while the new database is written.
 #[test]
-fn an_import_can_be_stopped() {
+fn an_import_can_be_stopped_at_any_time() {
+    let database = fixture("modan2_library").join("Modan2.db");
+    let (folder, mut library) = library();
+    let before = contents(folder.path());
+    let mut calls = 0;
+    loop {
+        let mut left = calls;
+        let result = library.import_modan2(&database, None, |_, _| {
+            if left == 0 {
+                return ControlFlow::Break(());
+            }
+            left -= 1;
+            ControlFlow::Continue(())
+        });
+        if result.is_ok() {
+            break;
+        }
+        assert_eq!(result, Err(Error::Cancelled), "after {calls}");
+        assert_eq!(contents(folder.path()), before, "after {calls}");
+        assert!(library.datasets().unwrap().is_empty(), "after {calls}");
+        calls += 1;
+    }
+    // The database, three files and their end, two datasets and their end.
+    assert_eq!(calls, 1 + 4 + 3);
+}
+
+#[test]
+fn progress_counts_the_files() {
     let (folder, mut library) = library();
     let before = contents(folder.path());
     let database = fixture("modan2_library").join("Modan2.db");
@@ -273,7 +311,7 @@ fn an_import_can_be_stopped() {
         }
     });
     assert_eq!(stopped, Err(Error::Cancelled));
-    assert_eq!(heard, [(0, 3), (1, 3), (2, 3), (3, 3)]);
+    assert_eq!(heard, [(0, 0), (0, 3), (1, 3), (2, 3), (3, 3)]);
     assert_eq!(contents(folder.path()), before);
     // Nothing is in the way of the next attempt.
     library.import_modan2(&database, None, go_on).unwrap();
@@ -287,7 +325,7 @@ fn an_import_that_panics_leaves_no_files() {
     let database = fixture("modan2_library").join("Modan2.db");
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         library.import_modan2(&database, None, |done, total| {
-            assert!(done < total, "on purpose");
+            assert!(total == 0 || done < total, "on purpose");
             ControlFlow::Continue(())
         })
     }));
@@ -301,14 +339,22 @@ fn modan2_can_save_during_an_import() {
     let modan2 = rusqlite::Connection::open(&database).unwrap();
     let (_folder, mut library) = library();
     library
-        .import_modan2(&database, None, |_, _| {
-            let sql = "UPDATE mddataset SET dataset_name = 'renamed'";
-            modan2.execute_batch(sql).unwrap();
+        .import_modan2(&database, None, |_, total| {
+            // The first time nothing has been read yet.
+            let name = if total == 0 { "before" } else { "after" };
+            let sql = format!("UPDATE mddataset SET dataset_name = '{name}'");
+            modan2.execute_batch(&sql).unwrap();
             ControlFlow::Continue(())
         })
         .unwrap();
-    // It still sees the moment at which it began.
-    dataset(&library, "삼엽충");
+    // It still sees the moment at which it was read.
+    let names: Vec<_> = library
+        .datasets()
+        .unwrap()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(names, ["before"; 2]);
 }
 
 /// Modan2 moves only one of the files with a specimen.
@@ -330,7 +376,7 @@ fn files_left_in_the_folder_of_another_dataset_are_found() {
             .iter()
             .map(|a| a.kind)
             .collect();
-        (kinds, report.warnings.join("\n"))
+        (kinds, words(&report))
     };
     fs::create_dir_all(data.join("2/originals")).unwrap();
     fs::rename(&original, data.join("2/originals/1.PNG")).unwrap();
@@ -356,7 +402,7 @@ fn what_modan2_would_have_shown_otherwise_is_reported() {
     ));
     let (_folder, mut library) = library();
     let report = library.import_modan2(&database, None, go_on).unwrap();
-    let warnings = report.warnings.join("\n");
+    let warnings = words(&report);
     for expected in [
         "5 landmarks have a name, but no specimen has more than 4",
         "now has 10000",
@@ -420,7 +466,7 @@ fn a_file_that_cannot_be_read_does_not_stop_the_import() {
     let (_folder, mut library) = library();
     let report = library.import_modan2(&database, None, go_on).unwrap();
     assert_eq!((report.specimens, report.attachments), (7, 2));
-    assert!(report.warnings.join("\n").contains("cannot be read"));
+    assert!(words(&report).contains("cannot be read"));
 }
 
 #[test]

@@ -15,6 +15,7 @@ use super::attachment::{
     AttachmentKind, Copied, copy_into, insert_attachment, is_plain, specimen_folder,
 };
 use super::dataset::{insert_edges, insert_polygons, set_baseline};
+use super::import_warning::{Dangling, ImportProblem, ImportWarning};
 use super::specimen::{insert_landmark, insert_trace, insert_value, points_from_value};
 use super::{
     CurveId, DatasetId, LandmarkId, Library, NEW_UUID, NOW, SpecimenId, VariableId, remove,
@@ -25,6 +26,9 @@ use crate::error::{Error, Result};
 /// The last Modan2 migration whose meaning is known here.
 const LAST_MIGRATION: &str = "010_20261008";
 
+/// Read at once, some 16 MB, before the user is asked whether to go on.
+const PAGES: i32 = 4096;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportReport {
     pub datasets: usize,
@@ -33,7 +37,7 @@ pub struct ImportReport {
     /// Results that Modan2 saved. They are counted but not copied.
     pub analyses_left: usize,
     /// What could not be taken over as it was.
-    pub warnings: Vec<String>,
+    pub warnings: Vec<ImportWarning>,
 }
 
 impl Library {
@@ -42,14 +46,15 @@ impl Library {
     /// Modan2's usual one, `data` next to the database.
     ///
     /// Copying the files can take many minutes. `progress` hears how many are done and how
-    /// many there are, and can stop the import. Others can use the library meanwhile.
+    /// many there are, 0 of 0 while the database is read, and can stop the import. Others can
+    /// use the library while files are copied.
     pub fn import_modan2(
         &mut self,
         database: &Path,
         storage: Option<&Path>,
         mut progress: impl FnMut(usize, usize) -> ControlFlow<()>,
     ) -> Result<ImportReport> {
-        let old = Old::open(database)?;
+        let old = Old::open(database, &mut progress)?;
         let storage = match (storage, database.parent()) {
             (Some(folder), _) => folder.to_path_buf(),
             (None, Some(folder)) => folder.join("data"),
@@ -76,7 +81,7 @@ impl Library {
             files: &files.of_object,
             report,
         };
-        import.run()?;
+        import.run(&mut || go_on(progress(files.total, files.total)))?;
         let report = import.report;
         tx.commit()?;
         Ok(report)
@@ -97,7 +102,10 @@ struct Old {
 }
 
 impl Old {
-    fn open(path: &Path) -> Result<Self> {
+    fn open(
+        path: &Path,
+        progress: &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
+    ) -> Result<Self> {
         if !path.is_file() {
             return Err(Error::invalid(format!(
                 "there is no file {}",
@@ -109,9 +117,17 @@ impl Old {
         // A copy in memory: everything is read from one moment, and Modan2 can go on saving
         // while the files are copied.
         let mut db = Connection::open_in_memory()?;
-        if Backup::new(&source, &mut db)?.step(-1)? != StepResult::Done {
-            return Err(Error::Busy);
+        // If Modan2 saves between two steps, SQLite starts the copy again.
+        let backup = Backup::new(&source, &mut db)?;
+        loop {
+            go_on(progress(0, 0))?;
+            match backup.step(PAGES)? {
+                StepResult::Done => break,
+                StepResult::More => {}
+                _ => return Err(Error::Busy),
+            }
         }
+        drop(backup);
         db.execute_batch("PRAGMA trusted_schema = OFF")?;
         let mut columns = HashMap::new();
         for table in [
@@ -214,11 +230,12 @@ struct Place<'a> {
     object: Option<&'a str>,
 }
 
-impl std::fmt::Display for Place<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.object {
-            Some(object) => write!(f, "{} / {object}", self.dataset),
-            None => f.write_str(self.dataset),
+impl Place<'_> {
+    fn warning(&self, problem: ImportProblem) -> ImportWarning {
+        ImportWarning {
+            dataset: Some(self.dataset.to_owned()),
+            specimen: self.object.map(str::to_owned),
+            problem,
         }
     }
 }
@@ -327,16 +344,15 @@ impl Files {
                 object: Some(object_name),
             };
             if several {
-                report.warnings.push(format!(
-                    "{place}: several files of the same kind; Modan2 shows only the first, which is copied"
-                ));
+                report
+                    .warnings
+                    .push(place.warning(ImportProblem::SeveralFiles));
             }
             for problem in self.copy_one(library, kind, (storage, *dataset), file)? {
-                report.warnings.push(format!("{place}: {problem}"));
+                report.warnings.push(place.warning(problem));
             }
         }
         report.attachments = self.of_object.values().map(|o| o.copies.len()).sum();
-        // Nothing can be stopped after this; the rest does not take long.
         go_on(progress(self.total, self.total))
     }
 
@@ -347,7 +363,7 @@ impl Files {
         kind: AttachmentKind,
         (storage, dataset): (&Path, i64),
         old: OldFile,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<ImportProblem>> {
         // As Modan2 finds it: whatever follows the last dot of the original path.
         let extension = old.original_path.rsplit('.').next().unwrap_or_default();
         let file_name = format!("{}.{extension}", old.object);
@@ -358,16 +374,16 @@ impl Files {
             old.name
         };
         if !is_plain(extension) {
-            return Ok(vec![format!("'{name}' has no usable file name extension")]);
+            return Ok(vec![ImportProblem::NoExtension { file: name }]);
         }
         let mut problems = Vec::new();
         let mut sources = Vec::new();
         match find(storage, &folder, Path::new(&file_name), old.size) {
             Some(file) => sources.push((kind, file)),
-            None => problems.push(format!(
-                "the file of '{name}' is not in {}",
-                folder.display()
-            )),
+            None => problems.push(ImportProblem::FileMissing {
+                file: name.clone(),
+                folder: folder.clone(),
+            }),
         }
         if kind == AttachmentKind::Image {
             let archived = Path::new("originals").join(&file_name);
@@ -377,9 +393,7 @@ impl Files {
                 && size > 0
                 && length(file) != Some(size)
             {
-                problems.push(format!(
-                    "the full-size original of '{name}' was not found, only a reduced copy"
-                ));
+                problems.push(ImportProblem::OriginalMissing { file: name.clone() });
             }
         }
         if sources.is_empty() {
@@ -414,14 +428,12 @@ impl Files {
                 }
                 // The rest of the library should not depend on one damaged file.
                 Err(Error::Io { path, message }) if path == source => {
-                    let what = match kind {
-                        AttachmentKind::ImageOriginal => "the full-size original of ",
-                        _ => "",
-                    };
-                    problems.push(format!(
-                        "{what}'{name}' cannot be read and is left out ({}: {message})",
-                        path.display()
-                    ));
+                    problems.push(ImportProblem::FileUnreadable {
+                        file: name.clone(),
+                        original: kind == AttachmentKind::ImageOriginal,
+                        path,
+                        message,
+                    });
                 }
                 Err(e) => return Err(e),
             }
@@ -524,7 +536,8 @@ struct Import<'a> {
 }
 
 impl Import<'_> {
-    fn run(&mut self) -> Result<()> {
+    /// `go_on` fails if the user has stopped the import.
+    fn run(&mut self, go_on: &mut dyn FnMut() -> Result<()>) -> Result<()> {
         let newest = self.old.rows(
             "migratehistory",
             &["name"],
@@ -535,10 +548,11 @@ impl Import<'_> {
             .first()
             .is_some_and(|name| name.as_str() > LAST_MIGRATION)
         {
-            self.report.warnings.push(
-                "this database was made by a newer Modan2; anything it added is not taken over"
-                    .into(),
-            );
+            self.report.warnings.push(ImportWarning {
+                dataset: None,
+                specimen: None,
+                problem: ImportProblem::NewerModan2,
+            });
         }
         let datasets = self.old.rows(
             "mddataset",
@@ -580,15 +594,16 @@ impl Import<'_> {
         )?;
         let mut new_ids = HashMap::new();
         for old in &datasets {
+            go_on()?;
             new_ids.insert(old.id, self.dataset(old)?);
         }
         self.tree(&datasets, &new_ids)?;
         self.report.analyses_left = self.old.rows("mdanalysis", &["id"], "", |_| ())?.len();
-        Ok(())
+        go_on()
     }
 
-    fn warn(&mut self, place: &Place<'_>, message: impl std::fmt::Display) {
-        self.report.warnings.push(format!("{place}: {message}"));
+    fn warn(&mut self, place: &Place<'_>, problem: ImportProblem) {
+        self.report.warnings.push(place.warning(problem));
     }
 
     /// Sets the parents once every dataset exists.
@@ -619,10 +634,7 @@ impl Import<'_> {
                         (id, parent),
                     )?;
                 }
-                _ => self.warn(
-                    &place,
-                    "its parent dataset does not exist, so it is now at the top",
-                ),
+                _ => self.warn(&place, ImportProblem::ParentMissing),
             }
         }
         Ok(())
@@ -741,7 +753,7 @@ impl Import<'_> {
     ) -> Result<Vec<LandmarkId>> {
         let names = json_list(&old.landmark_names);
         if names.is_none() {
-            self.warn(place, "the landmark names are unreadable");
+            self.warn(place, ImportProblem::LandmarkNamesUnreadable);
         }
         let names = names.unwrap_or_default();
         let used = objects.iter().map(|o| o.landmarks.len()).max().unwrap_or(0);
@@ -749,13 +761,8 @@ impl Import<'_> {
             !o.landmarks.is_empty() || json_map(&o.traces).is_some_and(|t| !t.is_empty())
         };
         if names.len() > used && objects.iter().any(recorded) {
-            self.warn(
-                place,
-                format!(
-                    "{} landmarks have a name, but no specimen has more than {used}; place or remove the others before an analysis",
-                    names.len()
-                ),
-            );
+            let named = names.len();
+            self.warn(place, ImportProblem::LandmarksUnused { named, used });
         }
         let mut ids = Vec::new();
         for position in 0..used.max(names.len()) {
@@ -791,7 +798,7 @@ impl Import<'_> {
         for item in split_list(&old.wireframe).filter(|e| !e.trim().is_empty()) {
             match group(item).as_deref() {
                 Some([a, b]) => edges.push([*a, *b]),
-                _ => skipped.push(format!("edge {}", item.trim())),
+                _ => skipped.push(Dangling::Edge(item.trim().to_owned())),
             }
         }
         insert_edges(self.tx, id, &edges)?;
@@ -800,7 +807,7 @@ impl Import<'_> {
         for item in split_list(&old.polygons).filter(|p| !p.trim().is_empty()) {
             match group(item) {
                 Some(corners) if corners.len() >= 3 => polygons.push(corners),
-                _ => skipped.push(format!("polygon {}", item.trim())),
+                _ => skipped.push(Dangling::Polygon(item.trim().to_owned())),
             }
         }
         insert_polygons(self.tx, id, &polygons)?;
@@ -809,17 +816,11 @@ impl Import<'_> {
             let baseline = group(&old.baseline.replace(',', "-"));
             match baseline.filter(|b| (2..=3).contains(&b.len())) {
                 Some(baseline) => set_baseline(self.tx, id, &baseline)?,
-                None => skipped.push(format!("baseline {}", old.baseline.trim())),
+                None => skipped.push(Dangling::Baseline(old.baseline.trim().to_owned())),
             }
         }
         if !skipped.is_empty() {
-            self.warn(
-                place,
-                format!(
-                    "left out, because they do not refer to landmarks that exist: {}",
-                    skipped.join(", ")
-                ),
-            );
+            self.warn(place, ImportProblem::Dangling(skipped));
         }
         Ok(ids)
     }
@@ -831,7 +832,7 @@ impl Import<'_> {
         place: &Place<'_>,
     ) -> Result<Vec<OldCurve>> {
         let Some(entries) = json_list(&old.curves) else {
-            self.warn(place, "the curve settings are unreadable");
+            self.warn(place, ImportProblem::CurvesUnreadable);
             return Ok(Vec::new());
         };
         let mut curves = Vec::new();
@@ -840,13 +841,12 @@ impl Import<'_> {
             let old_count = entry.get("n").and_then(Value::as_i64).unwrap_or(0);
             let count = old_count.clamp(2, MAX_SEMI_LANDMARKS as i64);
             if count != old_count {
-                self.warn(
-                    place,
-                    format!(
-                        "curve {} had {old_count} semi-landmarks and now has {count}",
-                        position + 1
-                    ),
-                );
+                let problem = ImportProblem::SemiLandmarks {
+                    curve: position + 1,
+                    before: old_count,
+                    now: count,
+                };
+                self.warn(place, problem);
             }
             // Modan2 has open curves only.
             self.tx.execute(
@@ -904,13 +904,11 @@ impl Import<'_> {
             )?;
             let merged = merged_values(objects, position);
             if !merged.is_empty() {
-                self.warn(
-                    place,
-                    format!(
-                        "variable {unique}: Modan2 told values apart by spaces around them; now the same: {}",
-                        merged.join(", ")
-                    ),
-                );
+                let problem = ImportProblem::ValuesMerged {
+                    variable: unique.clone(),
+                    values: merged.into_iter().map(str::to_owned).collect(),
+                };
+                self.warn(place, problem);
             }
             taken.insert(unique);
             ids.push(VariableId(self.tx.last_insert_rowid()));
@@ -927,10 +925,7 @@ impl Import<'_> {
         place: &Place<'_>,
     ) -> Result<()> {
         if object.landmarks.iter().any(|at| at.len() > dimension) {
-            self.warn(
-                place,
-                format!("landmarks had more than {dimension} coordinates; the others are left out"),
-            );
+            self.warn(place, ImportProblem::TooManyCoordinates { dimension });
         }
         for (def, at) in defs.iter().zip(&object.landmarks) {
             let coordinate = |i: usize| {
@@ -956,11 +951,11 @@ impl Import<'_> {
         place: &Place<'_>,
     ) -> Result<()> {
         let Some(traces) = json_map(&object.traces) else {
-            self.warn(place, "the traced curves are unreadable");
+            self.warn(place, ImportProblem::TracesUnreadable);
             return Ok(());
         };
         let anchors = json_map(&object.anchors).unwrap_or_else(|| {
-            self.warn(place, "the clicked points of the curves are unreadable");
+            self.warn(place, ImportProblem::AnchorsUnreadable);
             serde_json::Map::new()
         });
         for (key, trace) in &traces {
@@ -979,10 +974,7 @@ impl Import<'_> {
                         anchors.as_ref(),
                     )?;
                 }
-                _ => self.warn(
-                    place,
-                    format!("the trace '{key}' cannot be used and is left out"),
-                ),
+                _ => self.warn(place, ImportProblem::TraceUnusable { curve: key.clone() }),
             }
         }
         Ok(())
