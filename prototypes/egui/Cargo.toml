@@ -12,8 +12,10 @@ publish = false
 bytemuck = { version = "1", features = ["derive"] }
 eframe = "0.38"
 glam = { version = "0.34", features = ["bytemuck"] }
+log = "0.4"
 modan3-core = { path = "../../crates/modan3-core" }
 modan3-demo = { path = "../demo" }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [lints.rust]
 unsafe_code = "forbid"

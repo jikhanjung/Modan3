@@ -23,6 +23,13 @@ convention: breaking changes bump MINOR.
   nothing is saved.
 - Building needs Rust 1.89 or newer (was 1.85).
 
+### Fixed
+
+- The egui prototype could end without a word before its window appeared. On Windows it now uses
+  Direct3D 12 or OpenGL instead of Vulkan, which crashes in the drivers of older Intel graphics with
+  this version of wgpu. When something goes wrong at the start, a dialog says what (on Linux with
+  `zenity`), and `modan3-egui.log` in the temporary folder has the details.
+
 ## [0.0.1-alpha.1] - 2026-12-23
 
 A test build for choosing the GUI toolkit, not an application to work with. The archives hold the

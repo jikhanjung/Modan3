@@ -11,6 +11,7 @@ mod pictures;
 mod scene;
 mod self_test;
 mod space;
+mod start;
 mod state;
 mod theme;
 mod widgets;
@@ -18,7 +19,9 @@ mod widgets;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::process::ExitCode;
 
 use eframe::egui::{self, Align, Key, Modifiers, Rect, Role, Sense, Stroke, Ui, pos2, vec2};
 use modan3_core::error::Error;
@@ -45,31 +48,44 @@ struct Options {
     job: Option<self_test::Job>,
 }
 
-fn main() -> eframe::Result {
+fn main() -> ExitCode {
     let options = read_options(std::env::args().skip(1));
     let size = options.size.unwrap_or([1440.0, 900.0]);
-    let native = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size(size)
-            .with_min_inner_size([1100.0, 700.0]),
-        renderer: eframe::Renderer::Wgpu,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Modan3 prototype (egui)",
-        native,
-        Box::new(move |cc| {
-            let graphics = cc
-                .wgpu_render_state
-                .as_ref()
-                .ok_or("wgpu is not available")?;
-            if options.job.is_some() {
-                println!("{:?}", graphics.adapter.get_info());
-            }
-            let models = models::Models::new(graphics.clone());
-            Ok(Box::new(App::new(&cc.egui_ctx, options, Some(models))))
-        }),
-    )
+    let ask = options.job.is_none();
+    // Taken when the window opens.
+    let options = RefCell::new(Some(options));
+    let opened = || options.borrow().is_none();
+    start::run(ask, opened, |wgpu_options| {
+        let native = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size(size)
+                .with_min_inner_size([1100.0, 700.0]),
+            renderer: eframe::Renderer::Wgpu,
+            wgpu_options,
+            ..Default::default()
+        };
+        eframe::run_native(
+            "Modan3 prototype (egui)",
+            native,
+            Box::new(|cc| {
+                let graphics = cc
+                    .wgpu_render_state
+                    .as_ref()
+                    .ok_or("wgpu is not available")?;
+                let models = models::Models::new(graphics.clone());
+                let mut options = options.take().ok_or("the window was open before")?;
+                let adapter = graphics.adapter.get_info();
+                log::info!("opened with {adapter:?}");
+                if options.job.is_some() {
+                    println!("{adapter:?}");
+                } else if adapter.device_type == eframe::wgpu::DeviceType::Cpu {
+                    let slow = "그래픽 카드를 쓰지 못해 화면이 느릴 수 있습니다.";
+                    options.notice.get_or_insert_with(|| slow.to_owned());
+                }
+                Ok(Box::new(App::new(&cc.egui_ctx, options, Some(models))))
+            }),
+        )
+    })
 }
 
 fn read_options(mut args: impl Iterator<Item = String>) -> Options {

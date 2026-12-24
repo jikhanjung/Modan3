@@ -15,7 +15,14 @@ Modan3의 화면을 egui와 Tauri 중 무엇으로 만들지 정하기 위한 �
       xattr -dr com.apple.quarantine .
   를 한 번 실행한 뒤 앱을 엽니다.
 - Linux (Ubuntu 24.04 이상): 필요한 패키지는
-      sudo apt install libwebkit2gtk-4.1-0 libxkbcommon-x11-0
+      sudo apt install libwebkit2gtk-4.1-0 libxkbcommon-x11-0 zenity
+
+창이 안 뜨면: egui 쪽은 이유를 창으로 알려 줍니다. 아무것도 나오지 않으면 임시 폴더의 modan3-egui.log를
+먼저 다른 곳에 복사해 두고 보내 주세요 (Windows는 탐색기 주소창에 %TEMP%를 치면 나오는 폴더). 다시 실행하면
+새로 씁니다. 그런 다음 그래픽 방식을 바꿔 볼 수 있습니다. 명령 창에서:
+
+    set WGPU_BACKEND=gl
+    modan3-egui.exe
 
 화면은 셋입니다: 표본, 랜드마크, 형상 공간. 들어 있는 삼엽충은 모두 계산으로 만든 가짜입니다. 고친 것은
 프로그램을 닫으면 사라집니다.

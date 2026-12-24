@@ -18,8 +18,11 @@ wall; own database with a newly designed schema and a read-only Modan2 importer.
 ## Setup still to do
 
 - Devlog P01 M0: run both prototypes on real Windows, macOS and Linux desktops
-  (`prototypes/TESTING.md` checklist). So far they have run on CI machines only: no GPU, no high-DPI
-  screen, no typed Korean.
+  (`prototypes/TESTING.md` checklist). On the user's Windows 11 the Tauri one of alpha.1 opened and the
+  egui one did not (devlog 006; whether the fix helps there is open). Not tried yet: macOS and Linux
+  desktops, a high-DPI screen, typed Korean.
+- egui prototype: when eframe moves to wgpu 31, whose Vulkan no longer crashes in older Intel drivers on
+  Windows, look again at the order in `prototypes/egui/src/start.rs` (devlog 006).
 - Property tests (`proptest`) for the TPS and OBJ parsers. OBJ polygons with more than 4 corners are
   still split as if convex.
 - nalgebra 0.33's SVD returns wrong vectors for some rank-deficient matrices; `pca` and `procrustes`
