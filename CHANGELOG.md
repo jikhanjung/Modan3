@@ -21,6 +21,7 @@ convention: breaking changes bump MINOR.
   landmark screen for photographs and 3D models with a loupe, and a shape space that bends the
   photograph to any place in the plot. Light and dark theme. They show invented trilobites; still
   nothing is saved.
+- Building needs Rust 1.89 or newer (was 1.85).
 
 ## [0.0.1-alpha.1] - 2026-12-23
 

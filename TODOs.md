@@ -23,7 +23,8 @@ wall; own database with a newly designed schema and a read-only Modan2 importer.
 - Property tests (`proptest`) for the TPS and OBJ parsers. OBJ polygons with more than 4 corners are
   still split as if convex.
 - nalgebra 0.33's SVD returns wrong vectors for some rank-deficient matrices; `pca` and `procrustes`
-  avoid it. Do not use it for CVA or MANOVA without checking.
+  avoid it. Do not use it for CVA or MANOVA without checking. nalgebra 0.35 is possible since the MSRV
+  is 1.89: try whether its SVD is right.
 - EFA with full normalization: where the even harmonics are weak, the half-turn choice depends on the
   order of the specimens. Look for an order-independent reference.
 - Devlog P01 M2: missing-landmark estimation, Bookstein, CVA, MANOVA. Compare EFA with an

@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 nalgebra = { version = "0.33", default-features = false, features = ["std"] }
-rusqlite = { version = "0.40", default-features = false, features = ["bundled", "backup", "cache"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "backup", "cache"] }
 # float_roundtrip: without it, reading a stored coordinate can change its last digit.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"

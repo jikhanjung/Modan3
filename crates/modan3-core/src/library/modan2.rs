@@ -373,12 +373,13 @@ impl Files {
             let archived = Path::new("originals").join(&file_name);
             if let Some(file) = find(storage, &folder, &archived, old.size) {
                 sources.push((AttachmentKind::ImageOriginal, file));
-            } else if let (Some((_, file)), Some(size)) = (sources.first(), old.size) {
-                if size > 0 && length(file) != Some(size) {
-                    problems.push(format!(
-                        "the full-size original of '{name}' was not found, only a reduced copy"
-                    ));
-                }
+            } else if let (Some((_, file)), Some(size)) = (sources.first(), old.size)
+                && size > 0
+                && length(file) != Some(size)
+            {
+                problems.push(format!(
+                    "the full-size original of '{name}' was not found, only a reduced copy"
+                ));
             }
         }
         if sources.is_empty() {

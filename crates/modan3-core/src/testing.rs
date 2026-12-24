@@ -49,7 +49,9 @@ impl Random {
 
 pub fn turn(coords: &[f64], r: &[[f64; 3]; 3]) -> Vec<f64> {
     coords
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .flat_map(|p| [0, 1, 2].map(|k| (0..3).map(|i| p[i] * r[i][k]).sum()))
         .collect()
 }

@@ -14,7 +14,7 @@ impl Points {
         if !(2..=3).contains(&dim) {
             return Err(Error::invalid(format!("dimension {dim} is not 2 or 3")));
         }
-        if coords.len() % dim != 0 {
+        if !coords.len().is_multiple_of(dim) {
             return Err(Error::invalid(
                 "coordinate count does not fit the dimension",
             ));
