@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use eframe::egui::{Color32, ColorImage, Context, FontId, Pos2, Rect};
+use eframe::egui::{Color32, ColorImage, Context, FontId, Pos2, Rangef, Rect, Vec2};
 
 use crate::App;
 use modan3_study::Set;
 
+use crate::landmarks::DOT_OF_FOUR;
+use crate::scene::Camera;
 use crate::state::{Marks as _, Screen};
 use crate::theme::{self, Theme};
 
@@ -52,7 +54,14 @@ pub fn clean() {
 impl Job {
     /// `library` says whether there is an imported one to look at.
     pub fn all(dir: PathBuf, library: bool) -> Self {
-        let mut names = vec!["library", "table", "landmarks", "3d", "space"];
+        let mut names = vec![
+            "library",
+            "table",
+            "landmarks",
+            "3d",
+            "3d-perspective",
+            "space",
+        ];
         if library {
             names.extend([
                 "imported-library",
@@ -181,8 +190,11 @@ fn open(app: &mut App, screen: &str, set: Option<usize>) -> Result<(), String> {
     if let Some(specimen) = specimen {
         state.choose(specimen);
     }
-    if screen == "3d" && example {
-        state.mark = Some(4);
+    match screen {
+        "3d" if example => state.mark = Some(4),
+        // Nothing but the model and its landmarks, which the graphics card draws.
+        "3d-perspective" => state.mark = None,
+        _ => {}
     }
     state.screen = match screen {
         "library" | "table" => Screen::Library,
@@ -190,6 +202,8 @@ fn open(app: &mut App, screen: &str, set: Option<usize>) -> Result<(), String> {
         _ => Screen::Landmarks,
     };
     app.editor.four = screen != "3d-one";
+    app.editor.perspective = screen == "3d-perspective";
+    app.editor.wires = !app.editor.perspective;
     app.follow_set();
     app.library.table = screen == "table";
     Ok(())
@@ -278,6 +292,7 @@ impl Seen<'_> {
                 self.count("wire", 6, "dark pixels", dark)?;
                 self.numbers(1)
             }
+            "3d-perspective" => self.projection(),
             "imported-library" => {
                 self.shades("set 0", 8)?;
                 let cell = format!("cell {}", self.app.state.selected());
@@ -340,6 +355,100 @@ impl Seen<'_> {
         }
     }
 
+    /// The graphics card draws the model and its landmarks, but where the pointer meets them is
+    /// calculated without it. In every view both must agree.
+    fn projection(&self) -> Result<(), String> {
+        let app = self.app;
+        let entry = app.state.item();
+        let model = entry.model.as_ref().ok_or("there is no model")?;
+        let mesh = model.mesh()?;
+        let ball = crate::pictures::checked(&mesh)?;
+        let place = |name: &str| app.seen.get(name).ok_or(format!("{name} is missing"));
+        let canvas = place("view 0")?.union(*place("view 3")?);
+        let (mut whole, mut moved) = (0, 0);
+        for (v, (rect, side)) in app.views(canvas).into_iter().enumerate() {
+            let camera = app.camera(v, side, ball);
+            let flat = Camera {
+                eye: None,
+                ..camera
+            };
+            let on = |camera: &Camera, at| rect.min + camera.project(ball.to_unit(at), rect.size());
+
+            let corners = mesh.triangles().iter().flatten();
+            let corners = corners.map(|i| on(&camera, mesh.vertices()[*i as usize]));
+            let marks: Vec<[f64; 3]> = entry.landmarks.iter().filter_map(|m| m.at()).collect();
+            let dots: Vec<Pos2> = marks.iter().map(|at| on(&camera, *at)).collect();
+            // A landmark at the edge of the model reaches beyond it.
+            let reach = DOT_OF_FOUR + 1.25;
+            let around = dots
+                .iter()
+                .map(|at| Rect::from_center_size(*at, Vec2::splat(2.0 * reach)));
+            let expected =
+                around.fold(Rect::from_points(&corners.collect::<Vec<_>>()), Rect::union);
+            // At the edge of a view a pixel can be mixed with the line beside it.
+            let within = rect.shrink(1.0);
+            let found = self.bounds(within, |c| !close(*c, theme::MOUNT, 8));
+            let found = found.ok_or_else(|| format!("view {v} is empty"))?;
+            let expected = expected.intersect(within);
+            let off = (found.min - expected.min)
+                .abs()
+                .max((found.max - expected.max).abs());
+            println!("view {v}: the model is {off:?} beside its place");
+            if off.max_elem() > 1.5 {
+                return Err(format!("the model fills {found:?}, not {expected:?}"));
+            }
+
+            for (k, at) in dots.iter().enumerate() {
+                let place = Rect::from_center_size(*at, Vec2::splat(3.0 * reach));
+                // Another one that reaches into it would be taken for a part of this one.
+                let mut others = dots.iter().enumerate().filter(|(j, _)| *j != k);
+                if others.any(|(_, o)| place.expand(reach).contains(*o)) {
+                    continue;
+                }
+                let Some(red) = self.bounds(place, |c| close(*c, theme::LANDMARK_ON_MOUNT, 60))
+                else {
+                    continue;
+                };
+                // One that the model hides, if only in part, says nothing: the middle of what is
+                // left of it lies elsewhere. The soft edge of a whole one takes less than this.
+                if red.size().min_elem() < 2.0 * DOT_OF_FOUR - 0.75 {
+                    continue;
+                }
+                whole += 1;
+                let off = red.center().distance(*at);
+                if off > 1.0 || red.size().max_elem() > 2.0 * DOT_OF_FOUR + 1.5 {
+                    return Err(format!("landmark {k} is at {red:?}, not at {at:?}"));
+                }
+                moved += usize::from(on(&flat, marks[k]).distance(*at) > 5.0);
+            }
+        }
+        // In a small view from the side, few or none of them are whole.
+        report("all views", whole, 16, "landmarks in their places")?;
+        let what = "landmarks elsewhere than without perspective";
+        report("all views", moved, 4, what)
+    }
+
+    /// Around all pixels like this in a part of the window, in points.
+    fn bounds(&self, part: Rect, wanted: impl Fn(&Color32) -> bool) -> Option<Rect> {
+        let mut found = Rect::NOTHING;
+        for y in self.range(part.y_range(), 1) {
+            for x in self.range(part.x_range(), 0) {
+                if wanted(&self.image[(x, y)]) {
+                    let min = Pos2::new(x as f32, y as f32) / self.scale;
+                    found = found.union(Rect::from_min_size(min, Vec2::splat(1.0 / self.scale)));
+                }
+            }
+        }
+        found.is_positive().then_some(found)
+    }
+
+    /// The pixels along one side of the window that lie between two points of it.
+    fn range(&self, points: Rangef, side: usize) -> std::ops::Range<usize> {
+        let most = self.image.resolution()[side];
+        let pixel = |v: f32| ((v * self.scale).max(0.0) as usize).min(most);
+        pixel(points.min)..pixel(points.max)
+    }
+
     /// Numbers beside the landmarks are white with a dark rim. One may be left out where it would
     /// cover another landmark.
     fn numbers(&self, needed: usize) -> Result<(), String> {
@@ -363,12 +472,10 @@ impl Seen<'_> {
             .seen
             .get(place)
             .ok_or_else(|| format!("{place} is not on the screen"))?;
-        let [w, h] = self.image.resolution();
-        let clamp = |v: f32, most: usize| ((v * self.scale).max(0.0) as usize).min(most);
-        let (left, right) = (clamp(rect.left(), w), clamp(rect.right(), w));
-        let (top, bottom) = (clamp(rect.top(), h), clamp(rect.bottom(), h));
-        let row = move |y: usize| &self.image.pixels()[y * w + left..y * w + right];
-        Ok((top..bottom).flat_map(row))
+        let w = self.image.width();
+        let across = self.range(rect.x_range(), 0);
+        let row = move |y: usize| &self.image.pixels()[y * w + across.start..y * w + across.end];
+        Ok(self.range(rect.y_range(), 1).flat_map(row))
     }
 
     fn shades(&self, place: &str, needed: usize) -> Result<(), String> {

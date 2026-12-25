@@ -118,7 +118,7 @@ button.row:not([aria-selected="true"]):hover { background: var(--hover); }
 
 /* Frame --------------------------------------------------------------------- */
 #bar { flex: none; display: flex; align-items: center; height: 48px; padding: 0 12px 0 8px; border-bottom: 1px solid var(--line); }
-#bar nav { display: flex; align-self: stretch; }
+#bar nav { flex: none; display: flex; align-self: stretch; }
 #bar nav button { position: relative; padding: 0 12px; color: var(--quiet); }
 #bar nav button:hover { color: var(--text); }
 #bar nav button[aria-current="page"] { color: var(--text); font-weight: 600; }

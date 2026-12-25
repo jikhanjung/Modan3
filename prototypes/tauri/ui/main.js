@@ -174,6 +174,8 @@ try {
   brought = firstFull(sets.sets.filter((row) => row.imported));
   await enter(given ?? firstFull(sets.sets));
   show(given === null ? "library" : "landmarks");
+  // What stands there depends on the set and on the views, and the name takes the rest.
+  new ResizeObserver(now).observe($("#actions"));
   tell("library");
   const test = await invoke("self_test");
   if (test !== null) (await import("./self_test.js")).run(show, test);

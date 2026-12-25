@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use eframe::egui::{Color32, ColorImage, Context, TextureHandle, TextureId, TextureOptions};
 use glam::Vec3;
 use modan3_core::mesh::Mesh;
-use modan3_study::{Entry, Model, Picture, Region, Set, fitted};
+use modan3_study::{Entry, Model, Picture, Region, Set, eye_distance, fitted};
 
 /// In the order in which they are made.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -80,6 +80,8 @@ enum Made {
 pub struct Ball {
     pub centre: [f64; 3],
     pub radius: f64,
+    /// How many radii the eye is away from the centre in perspective.
+    pub eye: f64,
 }
 
 /// A model scaled to the unit sphere, with what its shading needs.
@@ -115,16 +117,21 @@ impl Ball {
         let limit = |k: usize, start: f64, pick: fn(f64, f64) -> f64| {
             corners().map(|v| v[k]).fold(start, pick)
         };
-        let centre = [0, 1, 2].map(|k| {
+        let ends = [0, 1, 2].map(|k| {
             let low = limit(k, f64::INFINITY, f64::min);
-            0.5 * low + 0.5 * limit(k, f64::NEG_INFINITY, f64::max)
+            [low, limit(k, f64::NEG_INFINITY, f64::max)]
         });
+        let centre = ends.map(|[low, high]| 0.5 * low + 0.5 * high);
         let far = |v: [f64; 3]| {
             let squares = [0, 1, 2].map(|k| (v[k] - centre[k]).powi(2));
             squares.iter().sum::<f64>()
         };
         let radius = corners().map(far).fold(0.0, f64::max).sqrt();
-        radius.is_normal().then_some(Self { centre, radius })
+        radius.is_normal().then(|| Self {
+            centre,
+            radius,
+            eye: eye_distance(ends.map(|[low, high]| high - low), radius),
+        })
     }
 }
 

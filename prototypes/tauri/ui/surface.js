@@ -9,13 +9,18 @@ const MESH = [
 uniform mat3 rotation;
 uniform vec3 scale;
 uniform vec2 shift;
+uniform float nearness;
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec3 normal;
 layout(location = 2) in float hollow;
+out vec3 at;
 out vec3 n;
 out float deep;
 void main() {
-  gl_Position = vec4(rotation * position * scale + vec3(shift, 0.0), 1.0);
+  at = rotation * position;
+  // As in Camera.project. The graphics card divides by the last one.
+  float w = 1.0 - at.z * nearness;
+  gl_Position = vec4(at * scale + vec3(shift, 0.0) * w, w);
   n = rotation * normal;
   deep = hollow;
 }`,
@@ -23,17 +28,21 @@ void main() {
   `#version 300 es
 precision highp float;
 uniform bool measure;
+uniform float nearness;
+in vec3 at;
 in vec3 n;
 in float deep;
 out vec4 result;
 void main() {
   if (measure) {
-    float z = gl_FragCoord.z * 255.0;
+    // Not gl_FragCoord.z, which in perspective is not in proportion to the distance.
+    float z = (0.5 - 0.25 * at.z) * 255.0;
     result = vec4(floor(z) / 255.0, fract(z), 0.0, 1.0);
     return;
   }
   vec3 m = normalize(n);
-  if (m.z < 0.0) m = -m;
+  // The side that the eye sees.
+  if (dot(m, vec3(0.0, 0.0, 1.0) - at * nearness) < 0.0) m = -m;
   float key = max(0.0, dot(m, vec3(-0.52, 0.58, 0.63)));
   float fill = max(0.0, dot(m, vec3(0.60, -0.35, 0.72)));
   float light = (0.05 + 0.92 * key + 0.24 * fill) * clamp(1.0 - 2.4 * deep, 0.35, 1.25);
@@ -98,7 +107,7 @@ function prepare() {
   textures = new Map();
   meshProgram = program(MESH);
   sheetProgram = program(SHEET);
-  for (const name of ["rotation", "scale", "shift", "measure"]) uniforms[name] = gl.getUniformLocation(meshProgram, name);
+  for (const name of ["rotation", "scale", "shift", "nearness", "measure"]) uniforms[name] = gl.getUniformLocation(meshProgram, name);
 }
 
 function program(sources) {
@@ -183,17 +192,17 @@ export function ready(s) {
 async function load(s) {
   const bytes = await ask("mesh", s.set, { specimen: s.index });
   const [vertices, indices] = new Uint32Array(bytes, 0, 2);
-  const [x, y, z, radius] = new Float64Array(bytes, 8, 4);
-  s.ball = { centre: [x, y, z], radius };
+  const [x, y, z, radius, eye] = new Float64Array(bytes, 8, 5);
+  s.ball = { centre: [x, y, z], radius, eye };
   // It is taken from the landmarks, but there were none.
   if (!s.analysedAs.some(Boolean)) s.step = 10 ** Math.round(Math.log10((2 * radius) / 1000));
   s.triangles = indices / 3;
   const mesh = { array: gl.createVertexArray(), count: indices, buffers: [gl.createBuffer(), gl.createBuffer()] };
   gl.bindVertexArray(mesh.array);
   gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffers[0]);
-  gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(bytes, 40, 28 * vertices), gl.STATIC_DRAW);
+  gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(bytes, 48, 28 * vertices), gl.STATIC_DRAW);
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.buffers[1]);
-  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(bytes, 40 + 28 * vertices, 4 * indices), gl.STATIC_DRAW);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(bytes, 48 + 28 * vertices, 4 * indices), gl.STATIC_DRAW);
   for (const [i, size] of [[0, 3], [1, 3], [2, 1]]) {
     gl.enableVertexAttribArray(i);
     gl.vertexAttribPointer(i, size, gl.FLOAT, false, 28, 12 * i);
@@ -216,16 +225,22 @@ export async function snapshot(s, width, height) {
   return canvas;
 }
 
-/** Centre and radius of a specimen in space: of its model, or else of its landmarks. */
+/** Centre and radius of a specimen in space, and how many radii from the centre the eye is in
+ *  perspective: of its model, or else of its landmarks. */
 export function ball(s) {
   if (s.ball) return s.ball;
   const all = s.landmarks.filter(Boolean);
-  if (!all.length) return { centre: [0, 0, 0], radius: 1 };
-  const centre = [0, 1, 2].map((k) => (Math.min(...all.map((p) => p[k])) + Math.max(...all.map((p) => p[k]))) / 2);
+  if (!all.length) return { centre: [0, 0, 0], radius: 1, eye: 4 };
+  const [low, high] = [Math.min, Math.max].map((end) => [0, 1, 2].map((k) => end(...all.map((p) => p[k]))));
+  const centre = low.map((v, k) => (v + high[k]) / 2);
   const radius = Math.max(...all.map((p) => Math.hypot(...p.map((v, k) => v - centre[k])))) || 1;
+  // The same as eye_distance in prototypes/study/src/view.rs, which is asked only for models.
+  const longest = Math.max(...low.map((v, k) => high[k] - v));
+  const eye = Math.min(4, Math.max(2, (2 * longest) / radius || 4));
+  const found = { centre, radius, eye };
   // It must not change while a landmark is moved.
-  if (!s.model) s.ball = { centre, radius };
-  return { centre, radius };
+  if (!s.model) s.ball = found;
+  return found;
 }
 /** A place on a specimen where its model is drawn: centred, with the radius 1. */
 export const normal = (s, p) => {
@@ -233,34 +248,48 @@ export const normal = (s, p) => {
   return p.map((v, k) => (v - centre[k]) / radius);
 };
 
-/** Looks along z at a mesh of radius 1; `scale` is that radius in CSS pixels. */
+/** Looks along z at a mesh of radius 1; `scale` is that radius in CSS pixels. In perspective
+ *  the eye is `eye` radii from the middle, otherwise infinitely far. Scale and pan change only
+ *  the picture, and the plane through the middle is as large for every eye. */
 export class Camera {
-  constructor(rotation, scale, width, height, pan = [0, 0]) {
-    Object.assign(this, { rotation, scale, width, height, pan });
+  constructor(rotation, scale, width, height, pan = [0, 0], eye = Infinity) {
+    Object.assign(this, { rotation, scale, width, height, pan, eye });
   }
   /** Place on the view in CSS pixels, then the distance towards the viewer. */
   project(p) {
     const m = this.rotation;
     const [x, y, z] = [0, 1, 2].map((r) => m[r] * p[0] + m[r + 3] * p[1] + m[r + 6] * p[2]);
-    return [this.width / 2 + this.pan[0] + x * this.scale, this.height / 2 + this.pan[1] - y * this.scale, z];
+    const k = this.scale / this.away(z);
+    return [this.width / 2 + this.pan[0] + x * k, this.height / 2 + this.pan[1] - y * k, z];
   }
+  /** How far something is from the eye, if the middle is 1 away. A landmark can lie beside the
+   *  eye or behind it: it still has a place, and on its own side. */
+  away(z) {
+    return Math.max(0.05, 1 - z / this.eye);
+  }
+  /** The line of all that is drawn at a place of the view. It begins between the eye and the ball. */
   ray(x, y) {
-    return { origin: this.place(x, y, 5), direction: unrotate(this.rotation, [0, 0, -1]) };
+    const [u, v] = this.middle(x, y);
+    const origin = this.place(x, y, Math.min(5, 0.75 * this.eye));
+    return { origin, direction: unrotate(this.rotation, [u / this.eye, v / this.eye, -1]) };
   }
   /** The place that `project` takes there. */
   place(x, y, z) {
-    const u = (x - this.width / 2 - this.pan[0]) / this.scale;
-    const v = (this.height / 2 + this.pan[1] - y) / this.scale;
-    return unrotate(this.rotation, [u, v, z]);
+    return unrotate(this.rotation, [...this.middle(x, y).map((v) => v * this.away(z)), z]);
+  }
+  /** The place on the plane through the middle, before the rotation is taken back. */
+  middle(x, y) {
+    return [(x - this.width / 2 - this.pan[0]) / this.scale, (this.height / 2 + this.pan[1] - y) / this.scale];
   }
 }
 
 function drawMesh({ array, count }, camera, measure) {
-  const { rotation, scale, width, height, pan } = camera;
+  const { rotation, scale, width, height, pan, eye } = camera;
   gl.useProgram(meshProgram);
   gl.uniformMatrix3fv(uniforms.rotation, false, rotation);
   gl.uniform3f(uniforms.scale, (2 * scale) / width, (2 * scale) / height, -0.5);
   gl.uniform2f(uniforms.shift, (2 * pan[0]) / width, (-2 * pan[1]) / height);
+  gl.uniform1f(uniforms.nearness, 1 / eye);
   gl.uniform1i(uniforms.measure, Number(measure));
   gl.enable(gl.DEPTH_TEST);
   gl.disable(gl.BLEND);

@@ -249,6 +249,25 @@ fn a_ray_from_the_front_meets_the_model_in_its_own_units() {
     assert!(pick(3.0).unwrap().is_none());
 }
 
+/// In perspective all rays come from the eye, which the page places where the bytes say.
+#[test]
+fn a_ray_from_the_eye_meets_the_model_where_it_is_drawn() {
+    let api = Api::open(None, None);
+    let scans = api.state().own[2].id;
+    let bytes = api.mesh(scans, 0).unwrap();
+    let head = bytes[8..48].as_chunks::<8>().0;
+    let head: Vec<f64> = head.iter().map(|b| f64::from_le_bytes(*b)).collect();
+    let (radius, eye) = (head[3], head[4]);
+    assert!((2.0..=4.0).contains(&eye), "{eye}");
+    for (u, v) in [(0.0, 0.0), (0.3, 0.2), (-0.4, 0.5), (0.1, -0.7)] {
+        let hit = api.pick(scans, 0, [0.0, 0.0, eye], [u / eye, v / eye, -1.0]);
+        let hit = hit.unwrap().unwrap();
+        let [x, y, z] = [0, 1, 2].map(|k| (hit[k] - head[k]) / radius);
+        let larger = eye / (eye - z);
+        assert!((x * larger - u).hypot(y * larger - v) < 1e-9);
+    }
+}
+
 /// Without their models, scans that lie in different ways are shown from one side.
 #[test]
 fn specimens_without_a_model_are_turned_like_the_mean() {

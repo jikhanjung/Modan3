@@ -17,9 +17,12 @@ wall; own database with a newly designed schema and a read-only Modan2 importer.
 ## Setup still to do
 
 - Devlog P01 M0: run both prototypes on real Windows, macOS and Linux desktops
-  (`prototypes/TESTING.md` checklist). Both open on the user's Windows 11 since alpha.2 (devlog 006).
-  Not reported yet: macOS and Linux desktops, a high-DPI screen, typed Korean, the file dialog of
-  "Modan2 자료 열기…", large models on a real graphics card.
+  (`prototypes/TESTING.md` checklist). Both open on the user's Windows 11 since alpha.2 (devlog 006),
+  and import a Modan2 library there without a noticeable wait (devlog 008). Not reported yet: macOS and
+  Linux desktops, a high-DPI screen, typed Korean, large models on a real graphics card, and whether a
+  specimen still seems to deform when it is turned in perspective (if so, look at the light next).
+- With the next specimen in space, egui goes back to the first direction and 100 %, while Tauri keeps
+  direction, zoom and place. Decide which, write it into `docs/design.md` and make both follow it.
 - Tauri prototype: the first look at the shape space takes 0.15 to 0.2 s, a little over the goal of 0.15 s.
 - egui prototype: when eframe moves to wgpu 31, whose Vulkan no longer crashes in older Intel drivers on
   Windows, look again at the order in `prototypes/egui/src/start.rs` (devlog 006).
@@ -39,6 +42,10 @@ wall; own database with a newly designed schema and a read-only Modan2 importer.
   at its middle): two points that close fold the deformation grid. Found with the demo data.
 - Results that Modan2 has saved are counted but not taken over. Decide whether to show them, to compute
   them again, or to say so when a library is imported.
+- Editing variables (sex and so on), which the user looked for in alpha.3: both prototypes only show them;
+  only name and note can be changed there. The core can already add, rename, remove and reorder variables and
+  set values; the real GUI needs values that are edited in the table, and the list of variables of a set.
+  Modan2 has both.
 - Specimens with a missing landmark: Modan2 estimates it, Modan3 leaves the specimen out, so the components
   of such a set differ (devlog 007). Goes with missing-landmark estimation (M2).
 - `data` of a long-used Modan2 holds files that no specimen refers to. The import leaves them out

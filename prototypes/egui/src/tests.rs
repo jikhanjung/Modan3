@@ -7,11 +7,13 @@ use eframe::egui::{
     Shape, TouchPhase, Vec2, vec2,
 };
 
+use glam::DVec3;
 use modan3_core::library::{LandmarkValue, Library, Trace};
-use modan3_study::{Mark, Model, Shelf, points};
+use modan3_study::{Mark, Model, Shelf, eye_distance, points};
 
 use crate::draw::Map;
 use crate::state::{Marks as _, Screen, Tool};
+use crate::theme::LANDMARK_ON_MOUNT;
 use crate::{App, Options};
 
 /// Where the invented sets are if nothing else is open.
@@ -189,6 +191,18 @@ impl Desk {
     /// Whether these words are in the window.
     pub fn says(&self, words: &str) -> bool {
         self.texts().any(|t| t.contains(words))
+    }
+
+    /// Where these words are written.
+    fn written(&self, words: &str) -> Pos2 {
+        let place = |s: &egui::epaint::ClippedShape| match &s.shape {
+            Shape::Text(text) if text.galley.text() == words => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        };
+        let place = self.shapes.iter().find_map(place);
+        place.unwrap_or_else(|| panic!("{words} is not in the window"))
     }
 
     fn map(&self) -> Map {
@@ -713,6 +727,17 @@ fn scans() -> Desk {
     desk
 }
 
+/// A desk with the scans, but only their landmarks are left.
+fn landmarks_alone() -> Desk {
+    let mut desk = Desk::new(Screen::Landmarks);
+    for e in &mut desk.app.state.sets[SCANS].entries {
+        e.model = None;
+    }
+    desk.app.state.choose_set(SCANS);
+    desk.frames(3);
+    desk
+}
+
 #[test]
 fn arrow_keys_move_a_landmark_over_a_model() {
     let mut desk = scans();
@@ -950,6 +975,207 @@ fn fitting_shows_a_model_from_its_front_again() {
 }
 
 #[test]
+fn perspective_is_chosen_once_for_all_specimens_and_has_no_scale() {
+    let mut desk = scans();
+    let shown = |desk: &Desk| {
+        let scale = desk.app.seen.contains_key("scale");
+        (desk.app.editor.perspective, scale)
+    };
+    assert_eq!(shown(&desk), (false, true));
+    let places = |desk: &Desk| {
+        let marks = 0..desk.app.state.item().landmarks.len();
+        let places = marks.map(|m| desk.at(&format!("mark {m}")));
+        places.collect::<Vec<_>>()
+    };
+    let foot = |desk: &Desk| {
+        let height = desk.app.seen["view 0"].bottom();
+        let own = |s: &&egui::epaint::ClippedShape| s.clip_rect.top() >= height;
+        let words = desk.shapes.iter().filter(own);
+        let words = words.filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos)),
+            _ => None,
+        });
+        words.collect::<Vec<_>>()
+    };
+    let (flat, before) = (places(&desk), foot(&desk));
+    desk.click(desk.written("원근"));
+    assert_eq!(shown(&desk), (true, false));
+    // Everything else at the foot stays where it is.
+    let after = foot(&desk);
+    assert_eq!(after.len() + 1, before.len());
+    assert!(after.iter().all(|w| before.contains(w)) && desk.says("100%"));
+    let gaps = places(&desk);
+    let gaps = gaps.iter().zip(&flat).map(|(a, b)| a.distance(*b));
+    assert!(gaps.fold(0.0, f32::max) > 8.0);
+
+    desk.app.state.choose(1);
+    desk.wait_for("view 0");
+    assert_eq!(shown(&desk), (true, false));
+    desk.click(desk.at("fit"));
+    assert_eq!(shown(&desk), (true, false));
+    // Photographs have a scale and nothing to choose.
+    desk.app.state.choose_set(PHOTOS);
+    desk.frames(2);
+    assert!(!desk.says("원근") && desk.app.seen.contains_key("scale"));
+    desk.app.state.choose_set(SCANS);
+    desk.wait_for("view 0");
+    assert_eq!(shown(&desk), (true, false));
+    desk.app.state.choose(0);
+    desk.wait_for("view 0");
+    desk.click(desk.written("직교"));
+    assert_eq!(shown(&desk), (false, true));
+    assert_eq!(places(&desk), flat);
+}
+
+#[test]
+fn a_model_is_marked_and_a_landmark_dragged_where_the_pointer_is_in_perspective() {
+    let mut desk = scans();
+    desk.app.editor.perspective = true;
+    desk.app.state.remove_mark(2);
+    desk.frames(2);
+    let ground = desk.app.seen["view 0"].left_top() + vec2(12.0, 12.0);
+    desk.drag(ground, vec2(25.0, 10.0));
+    let at = desk.app.seen["view 0"].center() + vec2(8.0, -70.0);
+    desk.click(at);
+    assert!(desk.app.state.item().complete());
+    assert!(desk.at("mark 2").distance(at) < 0.1);
+    desk.drag(at, vec2(-14.0, 60.0));
+    let to = desk.at("mark 2");
+    assert!(to.distance(at + vec2(-14.0, 60.0)) < 0.1, "{to:?}");
+    // Far enough to tell the steps from those without perspective.
+    desk.key(Key::ArrowDown, Modifiers::SHIFT);
+    let gap = desk.at("mark 2") - to - vec2(0.0, 10.0);
+    assert!(gap.length() < 0.05, "{gap:?}");
+}
+
+#[test]
+fn the_eye_is_as_far_away_as_the_size_of_the_specimen_asks_for() {
+    for mut desk in [scans(), landmarks_alone()] {
+        desk.app.editor.perspective = true;
+        desk.frames(2);
+        let entry = desk.app.state.item();
+        let placed = |(m, mark): (usize, &Mark)| Some((m, DVec3::from_array(mark.at()?)));
+        let marks = entry.landmarks.iter().enumerate().filter_map(placed);
+        let marks: Vec<(usize, DVec3)> = marks.collect();
+        let seen: Vec<DVec3> = if let Some(model) = &entry.model {
+            let mesh = model.mesh().expect("it is on the screen");
+            let corners = mesh.triangles().iter().flatten();
+            let corners = corners.map(|i| mesh.vertices()[*i as usize]);
+            corners.map(DVec3::from_array).collect()
+        } else {
+            marks.iter().map(|m| m.1).collect()
+        };
+        let low = seen.iter().copied().fold(DVec3::INFINITY, DVec3::min);
+        let high = seen.iter().copied().fold(DVec3::NEG_INFINITY, DVec3::max);
+        let centre = low.midpoint(high);
+        let radius = seen.iter().map(|v| v.distance(centre)).fold(0.0, f64::max);
+        let eye = eye_distance((high - low).to_array(), radius);
+        assert!(eye < 3.96, "{eye} does not differ from that of a ball");
+
+        let (view, camera) = (desk.app.seen["view 0"], desk.app.editor.camera);
+        for (m, at) in marks {
+            let at = camera.rotation.as_dquat() * ((at - centre) / radius);
+            let larger = (eye / (eye - at.z)) as f32;
+            let points = 0.5 * camera.zoom * view.size().min_elem() * larger;
+            let expected = view.center() + points * vec2(at.x as f32, -at.y as f32);
+            let found = desk.at(&format!("mark {m}"));
+            assert!(found.distance(expected) < 0.05, "{found:?} {expected:?}");
+        }
+    }
+}
+
+#[test]
+fn the_magnifier_shows_the_same_perspective_only_larger() {
+    let mut desk = landmarks_alone();
+    desk.app.editor.perspective = true;
+    // Small, so that some others are in the glass as well.
+    desk.app.editor.camera.zoom = 0.1;
+    desk.frames(2);
+    let held = desk.at("mark 3");
+    desk.click(held);
+    let glass = desk.app.seen["magnifier"];
+    let marks = 0..desk.app.state.item().landmarks.len();
+    let places = marks.map(|m| glass.center() + 4.0 * (desk.at(&format!("mark {m}")) - held));
+    // Nothing lies on the one in the middle.
+    let shown = |at: &Pos2| glass.contains(*at) && at.distance(glass.center()) > 12.0;
+    let expected: Vec<Pos2> = places.filter(shown).collect();
+    let own = desk.shapes.iter().filter(|s| s.clip_rect == glass);
+    let dots = own.filter_map(|s| match &s.shape {
+        Shape::Circle(c) if c.fill == LANDMARK_ON_MOUNT => Some(c.center),
+        _ => None,
+    });
+    let dots: Vec<Pos2> = dots.collect();
+    assert!(dots.len() > 2 && dots.len() == expected.len(), "{dots:?}");
+    for (found, expected) in dots.iter().zip(&expected) {
+        assert!(found.distance(*expected) < 0.2, "{found:?} {expected:?}");
+    }
+}
+
+#[test]
+fn landmarks_alone_are_moved_in_the_plane_of_the_view_in_perspective() {
+    let mut desk = landmarks_alone();
+    desk.app.editor.perspective = true;
+    desk.frames(2);
+    assert!(desk.says("직교") && !desk.app.seen.contains_key("scale"));
+    let depth = |desk: &Desk, m: usize| {
+        let at = desk.mark(m).map(|v| v as f32);
+        (desk.app.editor.camera.rotation * glam::Vec3::from_array(at)).z
+    };
+    let (from, before) = (desk.at("mark 3"), depth(&desk, 3));
+    desk.drag(from, vec2(40.0, -30.0));
+    assert!(desk.at("mark 3").distance(from + vec2(40.0, -30.0)) < 0.1);
+    assert!((depth(&desk, 3) - before).abs() < 1e-4);
+    // Someone types a place at the eye, or behind it, or far away.
+    let towards = desk.app.editor.camera.rotation.inverse() * glam::Vec3::Z;
+    for far in [2.0, 5.0, 100.0, 1e5, -1e5] {
+        let to = (far * towards + 0.05 * glam::Vec3::X).to_array();
+        desk.app.state.move_mark(3, to.map(f64::from));
+        for four in [false, true] {
+            desk.app.editor.four = four;
+            desk.frames(2);
+            let at = desk.at("mark 3");
+            assert!(at.x.is_finite() && at.y.is_finite(), "{far}: {at:?}");
+        }
+        for shape in &desk.shapes {
+            let place = shape.shape.visual_bounding_rect();
+            assert!(!place.any_nan(), "{far}: {:?}", shape.shape);
+        }
+    }
+}
+
+#[test]
+fn the_bar_has_room_for_long_names_in_the_smallest_window() {
+    let mut desk = Desk::new(Screen::Landmarks);
+    desk.size = vec2(1024.0, 768.0);
+    let set = &mut desk.app.state.sets[SCANS];
+    for (i, e) in set.entries.iter_mut().enumerate() {
+        e.name = format!("Estaingia bilobata Pocock 2024-{i:03} left cheek, second scan");
+    }
+    desk.app.state.words += 1;
+    desk.app.state.choose_set(SCANS);
+    desk.wait_for("view 0");
+    for four in [false, true] {
+        desk.app.editor.four = four;
+        desk.frames(2);
+        desk.check_words();
+        let [name, view] = ["Esta", "직교"].map(|start| {
+            let mut own = desk.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Text(t) if s.clip_rect.bottom() < 60.0 => {
+                    let rect = t.visual_bounding_rect();
+                    t.galley.text().starts_with(start).then_some(rect)
+                }
+                _ => None,
+            });
+            own.next().expect("it is in the bar")
+        });
+        assert!(name.width() > 100.0 && name.right() < view.left());
+        assert!(desk.written("원근").x < desk.written("한 뷰").x);
+        let count = desk.app.state.set().entries.len();
+        assert!(desk.says(&format!("1 / {count}")), "four views: {four}");
+    }
+}
+
+#[test]
 fn the_specimen_chosen_elsewhere_is_in_view_in_the_library() {
     let mut desk = Desk::new(Screen::Library);
     desk.app.state.screen = Screen::Landmarks;
@@ -1023,6 +1249,7 @@ fn every_screen_shows_every_set_of_a_library() {
                 desk.frames(1);
                 desk.app.library.table = other;
                 desk.app.editor.four = other;
+                desk.app.editor.perspective = other;
                 desk.frames(2);
                 if n < 2 {
                     desk.check_words();

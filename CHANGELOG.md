@@ -6,6 +6,22 @@ convention: breaking changes bump MINOR.
 
 ## [Unreleased]
 
+## [0.0.1-alpha.4] - 2026-12-25
+
+The fourth test build for choosing the GUI toolkit, still not an application to work with. 3D views now
+have a switch "직교 / 원근" (orthographic / perspective). Please open a 3D model, turn it in both, and say
+whether its shape still seems to change. `README.txt` in the archive says how to start the programs and
+what else to look at. The programs are not code-signed, so Windows and macOS warn on first start.
+
+### Added
+
+- 3D views can be switched between orthographic and perspective ("직교 / 원근" above the model). They start
+  orthographic. The perspective is as strong as Modan2's at first, but does not change with the zoom.
+
+### Fixed
+
+- In the egui prototype, the place of a specimen in its set ("1 / 4") could disappear beside a long name.
+
 ## [0.0.1-alpha.3] - 2026-12-24
 
 The third test build for choosing the GUI toolkit, still not an application to work with. Both
