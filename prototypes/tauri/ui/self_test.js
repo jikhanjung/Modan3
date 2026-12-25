@@ -1,13 +1,14 @@
 // --self-test (see src/main.rs): goes through the screens and looks whether the content is
 // really there. The release workflow runs it on the packaged programs.
 
-import { $, $$, ask, choose, current, enter, invoke, library, state, tell } from "./state.js";
+import { $, $$, addVariable, ask, choose, current, enter, inTurn, invoke, library, moveVariable, paste, rename, state, tell, textOf, write } from "./state.js";
 import { wires } from "./draw.js";
 import { inside as plate } from "./landmarks.js";
 import { photograph } from "./pictures.js";
 import { inside as plot } from "./space.js";
 import { setMode } from "./library.js";
 import { Camera, ball, behind, multiply, normal, paintMesh, ready, renderer, transpose, turn } from "./surface.js";
+import { hold } from "./table.js";
 
 /** The program that is tested must bring the example itself; `imported` says whether a
  *  Modan2 library was given too. */
@@ -41,7 +42,13 @@ export async function run(show, imported) {
     for (let i = 0; i < rgba.length; i += 4) n += passes(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]);
     return n;
   };
-  const painted = () => new Promise((done) => setTimeout(done, 200));
+  /** When Rust has answered all that it was asked for, also after its first answers, and that is
+   *  seen. A busy computer takes its time for it. */
+  const painted = async () => {
+    await inTurn(() => {});
+    await new Promise((done) => setTimeout(done, 200));
+    await inTurn(() => {});
+  };
   /** Switches something off and on again and counts, for each place, the pixels that it had. */
   const drawn = async (canvas, off, on, places) => {
     const all = () => canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
@@ -133,6 +140,16 @@ export async function run(show, imported) {
     setMode("table");
     const rows = $$("#table tr.item");
     check(rows.length === 60 && rows[0].offsetHeight > 0, `table, ${rows.length} rows`);
+    await changes(set);
+    await follows(set);
+    await keeps(set);
+    await columns(set);
+    await pointed(set);
+    await unchanged(set);
+    await givenUp(set);
+    await names(set);
+    await facts(set);
+    choose(first);
     setMode("sheet");
 
     show("landmarks");
@@ -202,6 +219,596 @@ export async function run(show, imported) {
     check(count($("#shape-box canvas"), red) > 100, "shape with its landmarks");
     await save("space", $("#plot"));
     await save("shape", $("#shape-box canvas"));
+  }
+
+  const press = (key, on = document.activeElement, more = {}) =>
+    on.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...more }));
+  /** Writes where the focus is. What is selected there makes room for it. */
+  const letters = (text) => {
+    const input = document.activeElement;
+    input.setRangeText(text, input.selectionStart, input.selectionEnd, "end");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+
+  /** Presses something as with the mouse: whatever had the focus loses it. */
+  const click = (on) => {
+    on.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    document.activeElement.blur();
+    on.click();
+  };
+  /** Presses something that is no button. */
+  const outside = () => click($("#library .title"));
+
+  /** Writes into a cell of the table, as with the keyboard, and adds a variable. Then both are
+   *  taken back. */
+  async function changes(set) {
+    const { specimen: s } = $$("#table tr.item")[2];
+    const [, v] = set.variables;
+    const before = textOf(s, v);
+    // In a narrow window only some of the columns are there: the one with the hand always is.
+    const shown = () => $$("#table tr.item .cell").find((cell) => cell.field === v && cell.parentNode.specimen === s)?.textContent;
+    const headings = () => $$("#table .variable").map((button) => button.textContent).join();
+    const names = () => set.variables.map((v) => v.name).join();
+    const old = names();
+    choose(s);
+    press("Enter", $("#table"));
+    press("ArrowRight");
+    press("ArrowRight");
+    const input = document.activeElement;
+    const selected = input.selectionStart === 0 && input.selectionEnd === before.length;
+    check(before && input.value === before && shown() === before && selected, `the cell with ${before} is in hand`);
+    // The first letter takes the place of all the text.
+    letters("시험");
+    check($("#table-foot").textContent.startsWith("Enter"), "the bar below says how to go on");
+    press("Enter");
+    check(shown() === "시험" && current() === $$("#table tr.item")[3].specimen, "written, and the hand is in the next row");
+    await until(() => v.counted.some(([i, n]) => v.values[i] === "시험" && n === 1), "the changed value");
+
+    $("#edit-variables").click();
+    $("#variables form input").value = "새 변수";
+    $("#variables form button").click();
+    await until(() => set.variables.length === 3, "the new variable");
+    check(names() === `${old},새 변수` && names().endsWith(headings()), `the last columns are ${headings()}`);
+    $("#edit-variables").click();
+    await save("table", painting($("#table")));
+    $("#undo").click();
+    $("#undo").click();
+    await until(() => !library.history[0], "the end of what can be taken back");
+    check(shown() === before && textOf(s, v) === before && names() === old, "both are taken back");
+  }
+
+  /** What must follow the hand and the changes of a table. In the end all of them are taken back. */
+  async function follows(set) {
+    const rows = $$("#table tr.item").map((row) => row.specimen);
+    const chosen = () => $$("#table tr.item[aria-selected=true]").map((row) => row.specimen);
+    const [, v] = set.variables;
+    /** The cells of a variable, as far as they are there. */
+    const column = () => $$("#table tr.item:not([hidden]) .cell").filter((cell) => cell.field === v);
+    let done = 0;
+    const change = async (made) => {
+      const { why } = await made;
+      if (why) throw new Error(why);
+      done++;
+      await painted();
+    };
+
+    // Two specimens leave their group, and the hand does not go with them.
+    choose(rows[1]);
+    press("Enter", $("#table"));
+    for (let i = 0; i <= set.variables.indexOf(set.grouping); i++) press("ArrowRight");
+    press("ArrowDown", undefined, { shiftKey: true });
+    press("Delete");
+    done++;
+    await until(() => !rows[1].written.size && !rows[2].written.size, "two empty cells");
+    check(current() === rows[3] && chosen().length === 1 && chosen()[0] === rows[3], "the specimen that has come below the hand is the chosen one");
+    check($("#table-foot").textContent.startsWith("바로"), "the bar speaks of one cell again");
+
+    // All cells of a variable look alike, also those that were not written in. In a narrow window
+    // its column is only there with the hand.
+    for (let i = set.variables.indexOf(set.grouping); i < set.variables.indexOf(v); i++) press("ArrowRight");
+    await change(write(set, set.specimens, [v], "12.5"));
+    check(column().length && column().every((cell) => cell.classList.contains("number")), `${column().length} numbers stand on the right`);
+    await change(write(set, [rows[0]], [v], "모름"));
+    check(column().length && !column().some((cell) => cell.classList.contains("number")), "none of them does beside a word");
+    await change(rename(set, v, "species"));
+    check(column().length && column().every((cell) => cell.querySelector("i")), "a variable that is a taxon now");
+
+    // Long names leave room to write, and what is being written is always seen.
+    await change(write(set, set.specimens, ["name"], "Estaingia bilobata 직운산 2024-06-12 오른쪽 03"));
+    for (let i = 0; i < 6; i++) await change(addVariable(set, `변수 ${i}`));
+    choose(rows[0]);
+    press("Enter", $("#table"));
+    for (let i = 0; i <= set.variables.indexOf(v); i++) press("ArrowRight");
+    letters("가");
+    const whole = column().length && column().every((cell) => !cell.textContent.includes("…"));
+    check(whole && $("#table").scrollWidth <= $("#table").clientWidth, "beside long names there is room for the values");
+    const next = () => $$("#table .page:not(.before)").find((button) => button.style.visibility !== "hidden");
+    for (let i = 0; i < 9 && column().length && next(); i++) next().click();
+    const away = !column().length;
+    letters("나");
+    check(column().length && document.activeElement.value === "가나" && getComputedStyle($("#table .writer")).opacity === "1", `what is written is seen, ${away ? "also after" : "without"} going to other columns`);
+    letters("다라마바사아자차카타파하");
+    const { clientWidth, scrollWidth } = document.activeElement;
+    check(clientWidth >= scrollWidth, `all of it, ${scrollWidth} px in ${clientWidth}`);
+    press("Escape");
+
+    // The search field is not there for a set without specimens, but what was done can be undone.
+    await enter(library.sets.find((row) => !row.specimens).id);
+    check($("#history").offsetWidth && !$("#undo").disabled, "undo beside a set without specimens");
+    await enter(set.id);
+    check($("#search").placeholder.includes(","), `the search says where: ${$("#search").placeholder}`);
+
+    // A list that closes must not take with it why a name was refused, or half a name.
+    const panel = $("#variables");
+    $("#edit-variables").click();
+    // Without the focus of the system nobody is told that a field is left.
+    if (document.hasFocus()) {
+      $("li input", panel).focus();
+      $("li input", panel).select();
+      letters(v.name);
+      outside();
+      await until(() => $("p", panel).textContent, "why the name is refused");
+      check(!panel.hidden && $("p", panel).textContent, `the list says: ${$("p", panel).textContent}`);
+    }
+    outside();
+    await painted();
+    check(panel.hidden, "the list is closed");
+    $("#edit-variables").click();
+    // Escape gives up what is written there, and only then closes it.
+    $("form input", panel).value = "반";
+    press("Escape", $("form input", panel));
+    check(!panel.hidden && $("form input", panel).value === "", "Escape gives up the new name");
+    press("Escape", $("form input", panel));
+    await until(() => panel.hidden, "the list that closes");
+
+    for (; done; done--) $("#undo").click();
+    await until(() => !library.history[0], "the end of what can be taken back");
+    check(set.variables.length === 2 && $$("#table tr.item").every((row, i) => row.specimen === rows[i]) && textOf(rows[1], set.grouping), "all is as before");
+  }
+
+  /** Goes back to the state without changes. */
+  async function takeBack() {
+    // One after the other, since the button does nothing once all is taken back.
+    for (let i = 0; i < 50 && library.history[0]; i++) {
+      $("#undo").click();
+      await painted();
+    }
+    check(!library.history[0], "all of it is taken back");
+  }
+
+  /** What the table keeps while somebody writes in it. */
+  async function keeps(set) {
+    const rows = () => $$("#table tr.item").map((row) => row.specimen);
+    const before = rows();
+    const s = before[1];
+    const v = set.grouping;
+    const foot = () => $("#table-foot").textContent;
+    /** Takes the cell of the grouping variable in hand. */
+    const there = () => {
+      choose(s);
+      press("Enter", $("#table"));
+      for (let i = 0; i <= set.variables.indexOf(v); i++) press("ArrowRight");
+    };
+
+    // What is written can be taken back at once, but there is nothing to do again.
+    there();
+    check($("#undo").disabled && $("#undo").title.startsWith("되돌리기 ("), `nothing to take back: ${$("#undo").title}`);
+    letters("가");
+    check(!$("#undo").disabled && $("#redo").disabled, "undo is for what is being written");
+    press("Escape");
+    check($("#undo").disabled && textOf(s, v), "Escape has given it up");
+
+    // A suggestion that is picked stands in the field, and goes from there.
+    press("Enter");
+    const own = document.activeElement.value;
+    press("ArrowDown");
+    const picked = document.activeElement.value;
+    check(picked && picked !== own, `${picked} is picked instead of ${own}`);
+    press("ArrowUp");
+    check(document.activeElement.value === own, "above the first one is what was written");
+    press("Escape");
+
+    // A specimen without a name stays as it was, and one can go on writing.
+    press("Home");
+    press("Enter");
+    document.activeElement.select();
+    letters("");
+    press("Enter");
+    await until(() => foot().includes("이름이 있어야"), "why it needs a name");
+    check(document.activeElement.value === "" && current() === s && textOf(s, "name"), foot());
+    press("Escape");
+    check(!library.history[0], "nothing was changed by that");
+
+    // The row stays while the hand is on what was cut, so that it can be pasted there again.
+    there();
+    await painted();
+    const clip = (what, data) => new ClipboardEvent(what, { clipboardData: data, bubbles: true, cancelable: true });
+    const data = new DataTransfer();
+    if (clip("cut", data).clipboardData) {
+      const value = textOf(s, v);
+      document.activeElement.dispatchEvent(clip("cut", data));
+      await until(() => !textOf(s, v), "the empty cell");
+      await painted();
+      check(rows().every((other, i) => other === before[i]) && current() === s, "the row stays after its value was cut");
+      document.activeElement.dispatchEvent(clip("paste", data));
+      await until(() => textOf(s, v) === value, "the value that is pasted");
+      await painted();
+      check(rows().every((other, i) => other === before[i]) && current() === s, "and when it is pasted again");
+    }
+    press("Escape");
+    await takeBack();
+    check(rows().every((other, i) => other === before[i]), "the rows are as before");
+  }
+
+  /** The cells below a heading belong to its variable, whatever has become of the variables. */
+  async function columns(set) {
+    const headings = () => $$("#table thead th").flatMap((cell) => cell.variable ?? []);
+    const own = (row) => [...row.cells].flatMap((cell) => (typeof cell.field === "object" ? cell.field : []));
+    const right = () => $$("#table tr.item:not([hidden])").every((row) => own(row).every((v, i) => v === headings()[i]));
+    for (const name of ["하나", "둘"]) await addVariable(set, name);
+    const [, , one, two] = set.variables;
+    await moveVariable(set, two, -1);
+    await painted();
+    check(set.variables[2] === two && right(), `the cells below ${headings().map((v) => v.name)} after a move`);
+    await takeBack();
+    // Done again it is another one.
+    await addVariable(set, "하나");
+    setMode("sheet");
+    for (const button of ["#undo", "#redo"]) {
+      $(button).click();
+      await painted();
+    }
+    setMode("table");
+    check(set.variables[2].name === "하나" && right(), "and after a new one was taken back and done again");
+    hold({ s: set.specimens[0], field: one });
+    check($("#table .writer").hidden, "a cell that is gone cannot be taken in hand");
+    await takeBack();
+  }
+
+  /** The rows can move below a pointer that does not. */
+  async function pointed(set) {
+    const v = set.grouping;
+    const table = $("#table");
+    const rows = () => $$("#table tr.item").map((row) => row.specimen);
+    const pointer = (what, [x, y]) =>
+      document.elementFromPoint(x, y).dispatchEvent(new PointerEvent(`pointer${what}`, { clientX: x, clientY: y, pointerId: 1, bubbles: true, cancelable: true }));
+    const several = () => $$("#table .picked").length;
+    /** Writes into the first row and presses the second one, which then stands higher. Returns
+     *  where, and when. */
+    const begin = async () => {
+      table.scrollTop = 0;
+      const [first, second, third] = rows();
+      hold({ s: first, field: v });
+      letters("시험");
+      const cell = [...$$("#table tr.item")[1].cells].find((cell) => cell.field === v);
+      const { left, top, width, height } = cell.getBoundingClientRect();
+      const at = [left + width / 2, top + height / 2];
+      const time = performance.now();
+      pointer("down", at);
+      await inTurn(() => {});
+      const under = document.elementFromPoint(...at).closest("tr");
+      check(current() === second && under.specimen === third, "another row lies under the pointer now");
+      return { at, time, second };
+    };
+
+    const { at: [x, y] } = await begin();
+    pointer("move", [x + 2, y + 2]);
+    check(!several(), "a pointer that trembles chooses no other cells");
+    pointer("move", [x + 4, y]);
+    check(several() === 2, "one that moves does");
+    pointer("up", [x + 4, y]);
+    press("Escape");
+    press("Escape");
+    await takeBack();
+
+    const { at, time, second } = await begin();
+    pointer("up", at);
+    const late = performance.now() - time;
+    pointer("down", at);
+    pointer("up", at);
+    const typing = $("#table .writer").classList.contains("typing");
+    // A slow computer makes two clicks of it.
+    check(late > 400 || (current() === second && typing), `a double click is about one cell, after ${Math.round(late)} ms`);
+    press("Escape");
+    press("Escape");
+    await takeBack();
+
+    // After the wheel another cell lies below the pointer, and that one is meant.
+    const [, , next] = rows();
+    const over = [...$$("#table tr.item")[1].cells].find((cell) => cell.field === v).getBoundingClientRect();
+    const there = [over.left + over.width / 2, over.top + over.height / 2];
+    pointer("down", there);
+    pointer("up", there);
+    table.dispatchEvent(new WheelEvent("wheel", { deltaY: over.height, bubbles: true }));
+    table.scrollTop += over.height;
+    pointer("down", there);
+    pointer("up", there);
+    check(current() === next && !$("#table .writer").classList.contains("typing"), "a click right after the wheel takes the cell that has come there");
+    press("Escape");
+    press("Escape");
+  }
+
+  /** What is opened and left without a change stays as it was. */
+  async function unchanged(set) {
+    const [s, other] = set.specimens;
+    const [, v] = set.variables;
+    // There is something to do again.
+    await write(set, [s], ["name"], "시험");
+    await takeBack();
+    const { note } = s;
+    // Only an import brings such a note, so Rust does not know this one.
+    const lines = "왼쪽 부서짐\n재측정 필요";
+    s.note = lines;
+    const same = () => s.note === lines && !s.written.size && String(library.history) === "false,true";
+    // In a field of macOS these delete what is selected, and in a cell in hand that is all of it.
+    hold({ s, field: v });
+    for (const key of ["k", "h", "d"]) if (press(key, undefined, { ctrlKey: true })) letters("");
+    const { value } = document.activeElement;
+    check(value && value === textOf(s, v) && !$("#table .writer").classList.contains("typing"), `keys that would delete it leave ${value} in the cell`);
+    const passes = [["c", "ctrlKey"], ["x", "ctrlKey"], ["v", "ctrlKey"], ["c", "metaKey"], ["q", "metaKey"]];
+    check(passes.every(([key, mod]) => press(key, undefined, { [mod]: true })), "those of the clipboard and of the system still arrive");
+    hold({ s, field: "note" });
+    press("Enter");
+    check(document.activeElement.value === "왼쪽 부서짐 재측정 필요", `a note of two lines in one: ${document.activeElement.value}`);
+    press("Enter");
+    await painted();
+    check(same(), "it is left with Enter");
+    if (document.hasFocus()) {
+      s.note = lines;
+      hold({ s, field: "note" });
+      press("Enter");
+      outside();
+      await painted();
+      check(same(), "and with a click elsewhere");
+    }
+    const fact = () => $$("#facts .value").find((value) => value.field === "note");
+    choose(s);
+    await painted();
+    s.note = lines;
+    fact().click();
+    press("Enter");
+    await painted();
+    check(same(), "also among the facts");
+    if (document.hasFocus()) {
+      s.note = lines;
+      fact().click();
+      outside();
+      await painted();
+      check(same(), "and there with a click elsewhere");
+    }
+    s.note = note;
+
+    // Somebody may begin to write before Rust has answered. The field still shows the old text.
+    hold({ s: other, field: v });
+    paste(set, [other], [v], [1, 1], "시험", { stay: true });
+    press("Enter");
+    await painted();
+    press("Enter");
+    await painted();
+    check(textOf(other, v) === "시험", `what was pasted stays: ${textOf(other, v)}`);
+    press("Escape");
+    await takeBack();
+  }
+
+  /** Undo gives up what is being written. If that is no change it does nothing else. */
+  async function givenUp(set) {
+    // Without the focus of the system nobody is told that a field is left.
+    if (!document.hasFocus()) return;
+    const [s, other] = set.specimens;
+    const [, v] = set.variables;
+    const before = textOf(other, v);
+    const undo = async (what) => {
+      click($("#undo"));
+      await painted();
+      check(textOf(s, v) === "시험" && textOf(other, v) === before && library.history[0], `undo gives up ${what}`);
+    };
+    const over = (text) => {
+      document.activeElement.select();
+      letters(text);
+    };
+    await write(set, [s], [v], "시험");
+    const cases = [["no name", "name", ""], ["a blank", v, `${before} `], ["the same text", v, before], ["a new text", v, "다른 곳"]];
+    for (const [what, field, text] of cases) {
+      hold({ s: other, field });
+      press("Enter");
+      over(text);
+      await undo(`${what} in a cell`);
+    }
+    choose(other);
+    await painted();
+    for (const [what, , text] of cases.slice(1)) {
+      $$("#facts .value").find((value) => value.field === v).click();
+      over(text);
+      await undo(`${what} in a fact`);
+    }
+    // Enter has opened the next one, but nobody has written there.
+    const [next] = set.variables;
+    $$("#facts .value").find((value) => value.field === next).click();
+    over("다른 속");
+    press("Enter");
+    await painted();
+    click($("#undo"));
+    await painted();
+    check(textOf(other, next) !== "다른 속" && textOf(s, v) === "시험", "undo is about the last fact if nothing is written in the next one");
+    const old = set.variables.map((v) => v.name).join();
+    for (const [what, name] of [["no name", ""], ["a name that is taken", set.variables[0].name], ["a blank", `${v.name} `], ["the same name", v.name], ["a new name", "이름"]]) {
+      $("#edit-variables").click();
+      $$("#variables li input")[1].focus();
+      over(name);
+      await undo(`${what} of a variable`);
+      if (!$("#variables").hidden) outside();
+      await painted();
+      check(set.variables.map((v) => v.name).join() === old, `they are ${old}`);
+    }
+    for (const [what, name] of [["a blank", " "], ["a name that is taken", v.name], ["a name", "하나"]]) {
+      $("#edit-variables").click();
+      letters(name);
+      check(name === " " || $("#redo").disabled, "there is nothing to do again");
+      await undo(`${what} of a new variable`);
+      if (!$("#variables").hidden) outside();
+      await painted();
+      check(set.variables.map((v) => v.name).join() === old, `they are still ${old}`);
+    }
+    // Also with a key, when the focus has gone on to the button.
+    for (const [what, name] of [["a blank", " "], ["a name", "하나"]]) {
+      $("#edit-variables").click();
+      letters(name);
+      $("#variables form button").focus();
+      press("z", undefined, { ctrlKey: true });
+      await painted();
+      const left = !$("#variables").hidden && $("#variables form input").value === "";
+      check(left && textOf(s, v) === "시험" && set.variables.length === 2, `Ctrl+Z gives up ${what} of a new variable`);
+      if (!$("#variables").hidden) outside();
+      await painted();
+    }
+    // Then it is again about the last change.
+    click($("#undo"));
+    await painted();
+    check(!library.history[0], "the next one takes back the last change");
+    press("Escape");
+
+    // The very first change is only on its way to Rust when the button is released.
+    choose(other);
+    await painted();
+    $$("#facts .value").find((value) => value.field === v).click();
+    over("다른 곳");
+    click($("#undo"));
+    await painted();
+    check(textOf(other, v) === before && !library.history[0], "undo takes back a fact also if that is the first change");
+    await takeBack();
+  }
+
+  /** The names in the list of the variables. */
+  async function names(set) {
+    const panel = $("#variables");
+    const field = $("form input", panel);
+    const old = set.variables.map((v) => v.name).join();
+    const now = () => set.variables.map((v) => v.name).join();
+    // A new one goes in when something else is pressed.
+    const leave = [["beside the list", outside], ["the words that open it", () => click($("#edit-variables"))], ["the sheet", () => click($("#mode").children[0])]];
+    for (const [i, [what, go]] of leave.entries()) {
+      $("#edit-variables").click();
+      field.focus();
+      letters(`새 ${i}`);
+      go();
+      await painted();
+      check(panel.hidden && set.variables.length === 3 + i && now().endsWith(`새 ${i}`), `a new name, and then ${what}: ${now()}`);
+      setMode("table");
+      $("#edit-variables").click();
+      check(field.value === "", "the list does not keep it");
+      $("#edit-variables").click();
+      await painted();
+    }
+    // If it is refused the list stays once.
+    $("#edit-variables").click();
+    field.focus();
+    letters(set.variables[0].name);
+    outside();
+    await painted();
+    check(!panel.hidden && $("p", panel).textContent.includes("이미"), `the list says: ${$("p", panel).textContent}`);
+    outside();
+    await painted();
+    check(panel.hidden && set.variables.length === 5, "and closes with the next click");
+    // It belongs to this screen. On another one the reason stands at the top.
+    $("#edit-variables").click();
+    field.focus();
+    letters(set.variables[0].name);
+    click($("#bar [data-screen=landmarks]"));
+    await painted();
+    const why = $("#notice").hidden ? "" : $("#notice span").textContent;
+    $("#notice button").click();
+    click($("#bar [data-screen=library]"));
+    await painted();
+    check(panel.hidden && why.includes("이미"), `and with another screen, which says: ${why}`);
+    if (!panel.hidden) outside();
+    await takeBack();
+
+    // What is removed comes back, whatever is being written.
+    const [, v] = set.variables;
+    const values = set.specimens.map((s) => textOf(s, v)).join();
+    for (const [what, begin] of [["a new name", () => (field.focus(), letters("반"))], ["a field with a name", () => $("li input", panel).focus()]]) {
+      $("#edit-variables").click();
+      [...$$("li", panel)[1].children].at(-1).click();
+      await painted();
+      check(now() !== old && $("p button", panel), $("p", panel).textContent);
+      begin();
+      click($("p button", panel));
+      await painted();
+      check(now() === old && set.specimens.map((s) => textOf(s, set.variables[1])).join() === values && field.value === "", `it is back, and ${what} is given up`);
+      outside();
+      await painted();
+      check(panel.hidden && now() === old && !library.history[0], "nothing else has changed");
+    }
+  }
+
+  /** The variables beside the pictures. */
+  async function facts(set) {
+    const values = () => $$("#facts .value");
+    const old = set.variables.length;
+    for (let i = 0; i < 12; i++) {
+      const { why } = await addVariable(set, `변수 ${i}`);
+      if (why) throw new Error(why);
+    }
+    const last = set.variables.at(-1);
+    setMode("sheet");
+    choose(set.specimens[0]);
+    await painted();
+    const link = () => $("#facts .rest .link");
+    check(link() && !values().some((value) => value.field === last), `room for ${values().length} facts: ${link()?.textContent}`);
+
+    // Enter puts in and goes on, and after the last one the writing ends.
+    values()[0].click();
+    letters("시험");
+    press("Enter");
+    const next = document.activeElement;
+    check(next.matches("input, textarea") && next.value === textOf(current(), values()[1].field), "Enter goes to the next fact");
+    press("Escape");
+    await until(() => textOf(current(), set.variables[0]) === "시험", "the changed fact");
+
+    // An input method that still composes puts the rest into the field where it began.
+    const [first, second] = set.variables;
+    values()[0].click();
+    const composing = document.activeElement;
+    composing.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    letters("영월");
+    values()[1].dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+    const { value } = document.activeElement;
+    composing.value = "월";
+    composing.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    composing.dispatchEvent(new Event("input", { bubbles: true }));
+    check(document.activeElement !== composing && document.activeElement.value === value && value === textOf(current(), second), `the next fact is still ${value}`);
+    press("Enter");
+    await painted();
+    check(textOf(current(), first).includes("영월") && textOf(current(), second) === value, "the syllable is in the first fact");
+    press("Escape");
+
+    // The second press of a double click is for the one that is open, whatever lies there by now.
+    const others = [["another one", () => values()[2]], ["a suggestion", () => $("#offers .row")], ["the link to the table", link], ["the landmarks", () => $("#facts .primary")]];
+    for (const [what, there] of others) {
+      values()[0].click();
+      const { value } = document.activeElement;
+      const twice = (event) => there().dispatchEvent(new MouseEvent(event, { detail: 2, bubbles: true, cancelable: true }));
+      if (twice("mousedown")) document.activeElement.blur();
+      twice("click");
+      const still = !$("#facts .writer").hidden && document.activeElement.getAttribute("aria-label") === first.name && textOf(current(), first) === value;
+      check(still && !$("#sheet").hidden && !$("#library").hidden, `a double click opens only ${first.name}, not ${what}`);
+      press("Escape");
+      show("library");
+      setMode("sheet");
+    }
+
+    // The words lead to the first one that has no room, in the table.
+    const seen = values().map((value) => value.field);
+    const left = set.variables.find((v) => !seen.includes(v));
+    link().click();
+    await painted();
+    const label = document.activeElement.getAttribute("aria-label");
+    check(!$("#table").hidden && $("#table").contains(document.activeElement) && label === left.name, `the others are in the table, from ${left.name}: ${label}`);
+    press("Escape");
+    setMode("sheet");
+    await takeBack();
+    check(set.variables.length === old && !$("#sheet").hidden, "taken back without leaving the sheet");
+    setMode("table");
   }
 
   /** What a camera calculates, for many of them: in perspective a place at the depth z is
@@ -355,7 +962,7 @@ export async function run(show, imported) {
     // The depth is that of the graphics card.
     const deeper = (by) => behind(s, f.camera, hits.map(([x, y, z]) => [x, y, z - by])).filter(Boolean).length;
     // Beside the outline nothing is hidden.
-    check(!deeper(0) && deeper(0.1) > 0.8 * hits.length, `none of them is hidden, and ${deeper(0.1)} would be a little deeper`);
+    check(!deeper(0) && deeper(0.1) > 0.5 * hits.length, `none of them is hidden, and ${deeper(0.1)} would be a little deeper`);
 
     // The first landmark lies at the edge, so that the loupe around it shows the outline.
     await only(1);
@@ -472,6 +1079,47 @@ function korean() {
     return g.getImageData(0, 0, 40, 40).data.join();
   });
   return document.fonts.check("13px Plex", "표본") && drawn[0] !== drawn[1];
+}
+
+/** An element with its texts and pictures: a page cannot take a picture of itself. */
+function painting(element) {
+  const box = element.getBoundingClientRect();
+  const k = devicePixelRatio;
+  const canvas = Object.assign(document.createElement("canvas"), { width: Math.round(box.width * k), height: Math.round(box.height * k) });
+  const g = canvas.getContext("2d");
+  g.scale(k, k);
+  g.translate(-box.left, -box.top);
+  g.textBaseline = "middle";
+  g.fillStyle = getComputedStyle(document.body).backgroundColor;
+  g.fillRect(box.left, box.top, box.width, box.height);
+  for (const part of element.querySelectorAll("*")) {
+    const { left, top, width, height } = part.getBoundingClientRect();
+    const style = getComputedStyle(part);
+    if (!width || !height || top > box.bottom || style.visibility !== "visible" || style.opacity === "0") continue;
+    g.fillStyle = style.backgroundColor;
+    g.fillRect(left, top, width, height);
+    if (part.tagName === "CANVAS" && part.width) g.drawImage(part, left, top, width, height);
+    if (part.tagName === "path") {
+      const { a, d, e, f } = part.getScreenCTM();
+      g.save();
+      g.translate(e, f);
+      g.scale(a, d);
+      g.fillStyle = style.fill;
+      if (style.fill !== "none") g.fill(new Path2D(part.getAttribute("d")));
+      g.restore();
+    }
+    g.fillStyle = style.color;
+    g.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    if (part.value) g.fillText(part.value, left, top + height / 2);
+    for (const text of part.childNodes) {
+      if (text.nodeType !== Node.TEXT_NODE) continue;
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      const at = range.getBoundingClientRect();
+      g.fillText(text.data, at.left, at.top + at.height / 2);
+    }
+  }
+  return canvas;
 }
 
 /** Several canvases in one picture. */

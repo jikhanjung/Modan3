@@ -1,6 +1,6 @@
 // The window: screens, top bar, theme and keys.
 
-import { $, $$, current, enter, icon, invoke, known, library as sets, listen, look, make, report, state, tell } from "./state.js";
+import { $, $$, current, enter, flying, icon, invoke, known, library as sets, listen, look, make, report, state, tell } from "./state.js";
 import { readColours } from "./draw.js";
 import { FONT, nameIn, widthOf } from "./names.js";
 import { prune as prunePictures } from "./pictures.js";
@@ -13,6 +13,8 @@ const screens = { library, landmarks, space };
 let screen = "library";
 
 export function show(name) {
+  // What is still being written goes in.
+  screens[screen].leave?.();
   screen = name;
   for (const key of Object.keys(screens)) $(`#${key}`).hidden = key !== name;
   for (const button of $$("#bar nav button")) {
@@ -27,9 +29,11 @@ export function show(name) {
 function now() {
   const s = current();
   const { name, specimens, analysis } = state.set;
-  $("#shown").hidden = $("#history").hidden = screen !== "landmarks" || !s;
-  $("#undo").disabled = !canUndo();
-  $("#redo").disabled = !canRedo();
+  $("#shown").hidden = screen !== "landmarks" || !s;
+  // Of all tables in the library, also while a set without specimens is shown, and of the
+  // landmarks where they are changed.
+  $("#history").hidden = screen === "space" || (screen === "landmarks" && !s);
+  undoable();
   $("#now").hidden = screen === "library" || (screen === "landmarks" && !s);
   if ($("#now").hidden) return;
 
@@ -56,6 +60,14 @@ function now() {
     const analysed = `표본 ${n(analysis ? specimens.filter((s) => s.analysed).length : specimens.length)}개`;
     $("#now").replaceChildren(nameIn("b", name, FONT.bold, room - widthOf(analysed, FONT.text)), quiet(analysed));
   }
+}
+/** Whether there is something to take back or to do again. What is being written is the last change
+ *  as soon as one of the buttons is pressed. */
+function undoable() {
+  const fresh = screen === "library" && (library.unfinished() || flying > 0);
+  const [undo, redo] = screen === "library" ? sets.history : [canUndo(), canRedo()];
+  $("#undo").disabled = !undo && !fresh;
+  $("#redo").disabled = !redo || fresh;
 }
 function arrow(text, path, by) {
   const button = make("button", { className: "button bare", title: text }, icon(path));
@@ -91,29 +103,33 @@ setTheme();
 
 for (const button of $$("#bar nav button")) button.addEventListener("click", () => show(button.dataset.screen));
 $("#notice button").addEventListener("click", () => ($("#notice").hidden = true));
-$("#undo").addEventListener("click", landmarks.undo);
-$("#redo").addEventListener("click", landmarks.redo);
+const takeBack = (again) => (screen === "library" ? library.back(again) : again ? landmarks.redo() : landmarks.undo());
+const MOD = /Mac/.test(navigator.platform) ? "Cmd" : "Ctrl";
+for (const [button, keys, again] of [["#undo", "Z", false], ["#redo", "Shift+Z", true]]) {
+  $(button).title += ` (${MOD}+${keys})`;
+  $(button).addEventListener("click", () => takeBack(again));
+}
 
 const FIELD = "input:not([type=checkbox], [type=radio])";
 // The menu of the web view can load the page anew, and all changes are only here.
 addEventListener("contextmenu", (e) => e.target.closest(FIELD) || e.preventDefault());
 addEventListener("keydown", (e) => {
   // Fields have their own keys, and their own undo.
-  if (e.target.closest(FIELD) || e.isComposing || screen !== "landmarks") return;
+  if (e.target.closest(FIELD) || e.isComposing || screen === "space") return;
   const letter = e.key.toLowerCase();
   if ((e.ctrlKey || e.metaKey) && (letter === "z" || letter === "y")) {
     e.preventDefault();
-    if (letter === "y" || e.shiftKey) landmarks.redo();
-    else landmarks.undo();
-  } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+    takeBack(letter === "y" || e.shiftKey);
+  } else if (screen === "landmarks" && !e.ctrlKey && !e.metaKey && !e.altKey) {
     landmarks.key(e);
   }
 });
 
-listen((what, specimen) => {
+listen((what, whose, more) => {
   if (!state.set) return;
-  if (what === "chosen" || what === "specimen") now();
-  for (const s of Object.values(screens)) s.changed(what, specimen);
+  if (what === "draft") return undoable();
+  if (["chosen", "specimen", "table", "library"].includes(what)) now();
+  for (const s of Object.values(screens)) s.changed(what, whose, more);
   if (what === "library") Promise.all([follow(), arrive()]).catch(report);
 });
 const resized = () => {

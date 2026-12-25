@@ -7,7 +7,7 @@ exclude = ["prototypes"]
 [workspace.package]
 # The one place the version lives (desktop/packaging-release.md §5).
 # crates/modan3/tests/version.rs checks that CHANGELOG.md has a section for it.
-version = "0.0.1-alpha.4"
+version = "0.0.1-alpha.5"
 edition = "2024"
 # Minimum supported Rust version; CI builds with it as well as with the pinned toolchain.
 rust-version = "1.89"

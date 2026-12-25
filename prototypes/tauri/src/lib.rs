@@ -1,5 +1,6 @@
 //! What the window asks for: the data sets, their pictures and models, and everything that
-//! has to be computed. No GUI here. What the user changes is kept by the page.
+//! has to be computed. No GUI here. What the user changes in landmarks is kept by the page, and
+//! the tables are changed here.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -10,20 +11,23 @@ use modan3_core::efa::Efa;
 use modan3_core::shape::Points;
 use modan3_core::warp::Grid;
 use modan3_study::{
-    Entry, Mark, Opening, Outcome, Progress, Region, Report, Set, Shelf, Study, demo, opened,
-    points,
+    Entry, Ledger, Mark, Opening, Outcome, Progress, Region, Report, Set, Shelf, Study, demo,
+    opened, points,
 };
 use serde::{Deserialize, Serialize};
 
 mod details;
 mod scan;
 mod space;
+mod table;
 pub use details::Details;
 use scan::Scan;
 pub use space::{Plot, PlotRequest, Shape, ShapeRequest};
+pub use table::{Changed, Column, Edit, Kept, Table};
 
 type Result<T> = std::result::Result<T, String>;
 
+const GONE: &str = "이 자료는 이제 없습니다.";
 /// No side of a picture is sent longer than this.
 const LARGEST: usize = 4096;
 /// Models that are kept, since clicks on them are answered from here.
@@ -47,6 +51,8 @@ struct State {
     imported: Vec<Arc<Set>>,
     /// The file given at the start and the invented example.
     own: Vec<Arc<Set>>,
+    /// What was changed in the tables.
+    ledger: Ledger,
     opening: Option<Opening>,
     /// Whether it copies a library, instead of opening the last copy.
     importing: bool,
@@ -66,6 +72,8 @@ pub struct Overview {
     failure: Option<String>,
     given: Option<u64>,
     notice: Option<String>,
+    /// Whether a change of a table can be taken back, and one done again.
+    history: [bool; 2],
 }
 
 #[derive(Serialize)]
@@ -155,6 +163,9 @@ impl State {
         match outcome {
             Outcome::Opened(sets, report) => {
                 self.imported = sets.into_iter().map(Arc::new).collect();
+                let all = self.imported.iter().chain(&self.own);
+                let known: Vec<u64> = all.map(|s| s.id).collect();
+                self.ledger.retain(|id| known.contains(&id));
                 self.report = report;
                 self.settled = true;
             }
@@ -239,6 +250,7 @@ impl Api {
             failure: state.failure.clone(),
             given: self.given,
             notice: self.notice.clone(),
+            history: state.history(),
         }
     }
 
@@ -282,7 +294,7 @@ impl Api {
         let state = self.state();
         let mut all = state.imported.iter().chain(&state.own);
         let set = all.find(|s| s.id == id).cloned();
-        set.ok_or_else(|| "이 자료는 이제 없습니다.".to_owned())
+        set.ok_or_else(|| GONE.to_owned())
     }
 
     pub fn details(&self, set: u64) -> Result<Details> {

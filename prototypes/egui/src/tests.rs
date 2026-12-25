@@ -1,10 +1,12 @@
 //! The window without a window: pointer and keyboard as events, and what they change.
 
+mod cells;
+
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    self, Event, ImeEvent, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect,
-    Shape, TouchPhase, Vec2, vec2,
+    self, Event, ImeEvent, Key, Modifiers, MouseWheelUnit, OutputCommand, PointerButton, Pos2,
+    RawInput, Rect, Shape, TouchPhase, Vec2, vec2,
 };
 
 use glam::DVec3;
@@ -12,6 +14,7 @@ use modan3_core::library::{LandmarkValue, Library, Trace};
 use modan3_study::{Mark, Model, Shelf, eye_distance, points};
 
 use crate::draw::Map;
+use crate::pictures::Pictures;
 use crate::state::{Marks as _, Screen, Tool};
 use crate::theme::LANDMARK_ON_MOUNT;
 use crate::{App, Options};
@@ -28,6 +31,12 @@ pub struct Desk {
     pub size: Vec2,
     time: f64,
     shapes: Vec<egui::epaint::ClippedShape>,
+    /// What was put on the clipboard last.
+    copied: Option<String>,
+    /// Whether the system was told in the last frame that something can be composed.
+    composing: bool,
+    /// Whether pictures and models are made. That takes long, and few tests look at them.
+    making: bool,
 }
 
 impl Desk {
@@ -39,15 +48,29 @@ impl Desk {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, options, None);
         app.state.screen = screen;
+        let sets = app.state.sets.iter().map(|s| s.id).collect();
+        app.pictures = Pictures::idle(&ctx, sets);
         let mut desk = Self {
             ctx,
             app,
             size: vec2(1440.0, 900.0),
             time: 0.0,
             shapes: Vec::new(),
+            copied: None,
+            composing: false,
+            making: false,
         };
         desk.frames(3);
         desk
+    }
+
+    /// Lets the threads make pictures and models from now on.
+    fn make_pictures(&mut self) {
+        if !self.making {
+            self.making = true;
+            let sets = self.app.state.sets.iter().map(|s| s.id).collect();
+            self.app.pictures = Pictures::new(&self.ctx, sets);
+        }
     }
 
     fn frame(&mut self, events: Vec<Event>) {
@@ -62,6 +85,12 @@ impl Desk {
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(input, |ui| app.show(ui));
         self.shapes = std::mem::take(&mut out.shapes);
+        self.composing = out.platform_output.ime.is_some();
+        for command in &out.platform_output.commands {
+            if let OutputCommand::CopyText(text) = command {
+                self.copied = Some(text.clone());
+            }
+        }
         out.drop_without_applying_deltas();
     }
 
@@ -72,12 +101,7 @@ impl Desk {
     }
 
     fn button(&mut self, pos: Pos2, pressed: bool) {
-        self.frame(vec![Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        }]);
+        self.frame(vec![button(pos, pressed, Modifiers::NONE)]);
     }
 
     pub fn click(&mut self, at: Pos2) {
@@ -121,6 +145,7 @@ impl Desk {
 
     /// Until something that a thread makes is on the screen.
     fn wait_for(&mut self, name: &str) {
+        self.make_pictures();
         for _ in 0..600 {
             self.frames(1);
             if self.app.seen.contains_key(name) {
@@ -214,6 +239,27 @@ impl Desk {
         self.app.state.item().landmarks[m]
             .at()
             .expect("it is placed")
+    }
+}
+
+/// The left button going down or up.
+fn button(pos: Pos2, pressed: bool, modifiers: Modifiers) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers,
+    }
+}
+
+/// A key going down.
+fn press(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
     }
 }
 
@@ -445,8 +491,9 @@ fn korean_is_composed_in_the_table() {
     desk.click(desk.at("note 3"));
     compose(&mut desk, &["ㅎ", "하", "한"], "한");
     compose(&mut desk, &["ㅆ", "쏘", "쏙"], "쪽");
-    assert_eq!(desk.app.state.item().note, "한쪽");
     assert_eq!(desk.app.state.selected(), 3);
+    desk.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(desk.app.state.set().entries[3].note, "한쪽");
 }
 
 #[test]
@@ -461,7 +508,16 @@ fn a_row_stays_while_its_name_is_typed_even_if_the_search_no_longer_finds_it() {
     compose(&mut desk, &["ㄱ", "가"], "가");
     desk.frames(2);
     compose(&mut desk, &["ㅇ", "으", "은"], "은");
+    desk.key(Key::Enter, Modifiers::NONE);
     assert_eq!(desk.app.state.sets[PHOTOS].entries[3].name, "가은");
+    let there = |desk: &mut Desk| {
+        desk.app.seen.clear();
+        desk.frames(2);
+        desk.app.seen.contains_key("row 3")
+    };
+    assert!(there(&mut desk));
+    desk.key(Key::Escape, Modifiers::NONE);
+    assert!(!there(&mut desk));
 }
 
 #[test]
@@ -773,6 +829,7 @@ fn landmarks_are_in_sight_also_if_the_model_cannot_be_opened() {
             }
         }
         desk.app.state.choose_set(SCANS);
+        desk.make_pictures();
         [0, 1].map(|i| {
             desk.app.state.choose(i);
             for _ in 0..600 {
@@ -1299,6 +1356,9 @@ fn a_library_is_chosen_unless_the_user_already_does_something() {
             size: vec2(1440.0, 900.0),
             time: 0.0,
             shapes: Vec::new(),
+            copied: None,
+            composing: false,
+            making: true,
         };
         if touched {
             desk.app.touched = true;
@@ -1321,6 +1381,8 @@ fn a_library_that_is_opened_again_takes_the_place_of_the_first() {
     let (before, own) = (ids(&desk), desk.app.state.imported());
     desk.app.state.move_mark(0, [1.0, 2.0, 0.0]);
     // Its pictures are only just being made.
+    desk.make_pictures();
+    desk.frames(1);
     let second = folder.options(&modan2_library());
     desk.app.import = crate::opening::Import::new(&desk.ctx, second.shelf, second.database);
     desk.wait_for_library();
@@ -1334,7 +1396,7 @@ fn a_library_that_is_opened_again_takes_the_place_of_the_first() {
     assert!(desk.app.state.set < own && !desk.app.state.can_undo());
     for screen in [Screen::Library, Screen::Landmarks, Screen::Space] {
         desk.app.state.screen = screen;
-        for _ in 0..200 {
+        for _ in 0..600 {
             desk.frames(1);
             if desk.app.pictures.waiting() == 0 {
                 break;
@@ -1360,6 +1422,7 @@ fn a_photograph_lies_under_its_landmarks() {
     desk.app.state.choose(item);
     let size = desk.app.state.item().picture.as_ref().map(|p| p.size);
     let [w, h] = size.expect("it has one").map(|v| v as f64);
+    desk.make_pictures();
     for _ in 0..600 {
         desk.frames(1);
         if desk.app.pictures.waiting() == 0 {
@@ -1427,9 +1490,13 @@ fn every_set_is_looked_at_in_its_own_way() {
     desk.app.state.choose(7);
     desk.click(desk.at(&format!("set {SCANS}")));
     assert_eq!((desk.app.state.set, desk.app.state.selected()), (SCANS, 0));
-    assert!(!desk.app.library.table);
-    desk.click(desk.at(&format!("set {PHOTOS}")));
+    desk.click(desk.at("search"));
+    desk.write("nirgends");
+    // The sheet or the table is one choice for all of them.
     assert!(desk.app.library.table);
+    desk.click(desk.written("도판"));
+    desk.click(desk.at(&format!("set {PHOTOS}")));
+    assert!(!desk.app.library.table && !desk.says("nirgends"));
     assert_eq!(desk.app.state.selected(), 7);
     // The row above them only holds them.
     desk.click(desk.at("set 0"));

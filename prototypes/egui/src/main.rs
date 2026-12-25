@@ -34,7 +34,7 @@ use modan3_study::{Set, Shelf};
 
 use state::{Screen, State};
 use theme::{BODY, regular, strong};
-use widgets::{Icon, text, text_within};
+use widgets::{CONTROL, Icon, text, text_within};
 
 const SCREENS: [(Screen, &str); 3] = [
     (Screen::Library, "표본"),
@@ -192,6 +192,7 @@ struct App {
     /// Whether a text field had the keyboard when the frame began: the key that ends the typing
     /// must not do anything else.
     typing: bool,
+    keyboard: library::Keyboard,
     /// Where parts of the last frame were drawn, for the self-test.
     seen: HashMap<String, Rect>,
     job: Option<self_test::Job>,
@@ -213,10 +214,11 @@ impl eframe::App for App {
 
     /// Where the pointer happens to be must not change what is saved.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
-        if self.job.is_some() {
+        if let Some(job) = &mut self.job {
             input
                 .events
                 .retain(|e| !matches!(e, egui::Event::PointerMoved(_)));
+            input.events.extend(job.events());
         }
     }
 }
@@ -249,6 +251,7 @@ impl App {
             state,
             notice: options.notice,
             typing: false,
+            keyboard: library::Keyboard::default(),
             seen: HashMap::new(),
             job: options.job,
         }
@@ -257,16 +260,28 @@ impl App {
     fn show(&mut self, ui: &mut Ui) {
         let t = theme::of(ui.ctx());
         self.pictures.collect();
+        self.listen(ui.ctx());
         self.seen.clear();
         self.typing = widgets::typing(ui.ctx());
         self.arrive(ui);
         self.shortcuts(ui);
         self.follow_set();
+        if self.state.screen != Screen::Library {
+            self.put_down();
+        }
         self.space.follow(self.state.selected());
         let all = ui.max_rect();
         ui.painter().rect_filled(all, 0.0, t.ground);
         let (bar, mut rest) = all.split_top_bottom_at_y(all.top() + BAR);
-        widgets::pane(ui, bar, "bar", |ui| self.bar(ui, bar));
+        let screen = self.state.screen;
+        let undo = widgets::pane(ui, bar, "bar", |ui| self.bar(ui, bar));
+        // The cell in hand first takes in what was typed, however soon after it the screen was
+        // changed.
+        let next = std::mem::replace(&mut self.state.screen, screen);
+        let left = next != screen && self.library.cells.hand().is_some();
+        if !left {
+            self.state.screen = next;
+        }
         if self.notice.is_some() {
             let (line, below) = rest.split_top_bottom_at_y(rest.top() + 40.0);
             widgets::pane(ui, line, "notice", |ui| self.show_notice(ui, line));
@@ -279,9 +294,20 @@ impl App {
             Screen::Landmarks => widgets::pane(ui, rest, "editor", |ui| self.editor(ui, rest)),
             Screen::Space => widgets::pane(ui, rest, "space", |ui| self.space(ui, rest)),
         }
+        if left {
+            self.put_down();
+            self.state.screen = next;
+            ui.ctx().request_repaint();
+        }
+        if let Some(again) = undo {
+            // After the press on the button, if both came in this frame: that puts the cell down.
+            self.take_back(again);
+            ui.ctx().request_repaint();
+        }
         if self.state.screen != Screen::Landmarks {
             self.editor.refused = None;
         }
+        self.end_listening(ui.ctx());
         self.pictures.settle();
         if let Some(models) = &mut self.models {
             models.settle(&self.pictures.solids().collect());
@@ -319,34 +345,51 @@ impl App {
         if set.id == self.showing {
             return;
         }
-        let known = self.looks.remove(&set.id);
+        let id = set.id;
+        self.put_down();
+        self.hide_variables();
+        let set = self.state.set();
+        let known = self.looks.remove(&id);
         let (library, space) =
             known.unwrap_or_else(|| (library::Look::new(set), space::Look::new(set)));
         let before = std::mem::replace(&mut self.showing, set.id);
         let library = std::mem::replace(&mut self.library, library);
+        // The sheet or the table is one choice for all sets.
+        self.library.table = library.table;
         let space = std::mem::replace(&mut self.space, space);
         if self.state.sets.iter().any(|s| s.id == before) {
             self.looks.insert(before, (library, space));
         }
     }
 
-    /// Undo and redo, where their buttons are, and not while something is being dragged.
+    /// Undo and redo, where their buttons are, and not while something is being dragged. A cell in
+    /// hand listens to them itself.
     fn shortcuts(&mut self, ui: &Ui) {
-        if self.typing || self.state.screen != Screen::Landmarks || self.holding(ui) {
+        if self.typing || self.state.screen == Screen::Space || self.holding(ui) {
             return;
         }
         let pressed = |m, k| ui.input_mut(|i| i.consume_key(m, k));
         if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
             || pressed(Modifiers::COMMAND, Key::Y)
         {
-            self.state.redo();
+            self.undo(true);
         } else if pressed(Modifiers::COMMAND, Key::Z) {
-            self.state.undo();
+            self.undo(false);
+        }
+    }
+
+    /// Takes back what was done last on this screen, or does it `again`.
+    fn undo(&mut self, again: bool) {
+        match (self.state.screen, again) {
+            (Screen::Library, _) => self.take_back(again),
+            (_, true) => self.state.redo(),
+            (_, false) => self.state.undo(),
         }
     }
 
     /// Screens on the left, what is looked at in the middle, what can be done with it on the right.
-    fn bar(&mut self, ui: &mut Ui, bar: Rect) {
+    /// Says whether a change of a table is to be taken back, or to be done again.
+    fn bar(&mut self, ui: &mut Ui, bar: Rect) -> Option<bool> {
         let t = theme::of(ui.ctx());
         let mut x = bar.left() + 8.0;
         for (screen, name) in SCREENS {
@@ -381,11 +424,24 @@ impl App {
             ui.ctx().set_theme(other);
         }
         let rest = Rect::from_x_y_ranges(x + 8.0..=end.x - 24.0, bar.y_range());
+        let mut undo = None;
         match self.state.screen {
-            Screen::Library => {}
+            Screen::Library => {
+                let end = pos2(rest.right() - 16.0, rest.center().y);
+                // What is being written is the last change as soon as the button is pressed.
+                let fresh = self.unfinished();
+                let [back, again] = [false, true].map(|again| self.state.can_take_back(again));
+                let can = [back || fresh, again && !fresh];
+                for (name, x) in [("undo", end.x - CONTROL), ("redo", end.x)] {
+                    let place = Rect::from_center_size(pos2(x, end.y), vec2(CONTROL, CONTROL));
+                    self.seen.insert(name.to_owned(), place);
+                }
+                undo = widgets::undo_buttons(ui, end, can);
+            }
             Screen::Landmarks => self.editor_bar(ui, rest),
             Screen::Space => self.space_bar(ui, rest),
         }
+        undo
     }
 
     fn show_notice(&mut self, ui: &mut Ui, line: Rect) {

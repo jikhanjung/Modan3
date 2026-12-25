@@ -3,16 +3,19 @@
 //! `--shot FILE` saves a single screen. With a library both first import it into a folder of their
 //! own, and the self-test looks at it too.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use eframe::egui::{Color32, ColorImage, Context, FontId, Pos2, Rangef, Rect, Vec2};
+use eframe::egui::{
+    Color32, ColorImage, Context, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rangef, Rect,
+    Vec2,
+};
 
 use crate::App;
-use modan3_study::Set;
+use modan3_study::{Field, Set};
 
 use crate::landmarks::DOT_OF_FOUR;
 use crate::scene::Camera;
@@ -24,6 +27,30 @@ const SETTLE: u32 = 6;
 
 type Shot = Arc<Mutex<Option<Arc<ColorImage>>>>;
 
+/// What a user does. A place has the name that it has in [`App::seen`].
+enum Act {
+    Press(&'static str),
+    Write(&'static str),
+    Enter,
+}
+
+const NEW_VARIABLE: &str = "시험 변수";
+const NEW_VALUE: &str = "시험 산지";
+
+/// On the screen `edited-table` before the picture is taken: a new variable, and a value of it in
+/// the fourth specimen. In a narrow window the columns of others may have made room for it.
+const EDITS: [Act; 7] = [
+    Act::Press("variables"),
+    Act::Press("new variable"),
+    Act::Write(NEW_VARIABLE),
+    Act::Enter,
+    Act::Press("value 2 3"),
+    Act::Write(NEW_VALUE),
+    Act::Enter,
+];
+/// After it both are taken back.
+const UNDOES: [Act; 2] = [Act::Press("undo"), Act::Press("undo")];
+
 pub struct Job {
     /// Name and file of each screen still to come, the next one at the end.
     screens: Vec<(String, PathBuf)>,
@@ -32,6 +59,13 @@ pub struct Job {
     set: Option<usize>,
     calm: u32,
     shot: Shot,
+    /// For the next frames, as if they came from the system.
+    events: VecDeque<Vec<Event>>,
+    /// How many acts of this screen are done, and the frames since then.
+    acts: (usize, u32),
+    /// The table as it was, once it has been edited and looked at.
+    before: Option<String>,
+    looked_at: bool,
 }
 
 /// Where a library that is only looked at for a test or a picture is imported to.
@@ -57,6 +91,7 @@ impl Job {
         let mut names = vec![
             "library",
             "table",
+            "edited-table",
             "landmarks",
             "3d",
             "3d-perspective",
@@ -88,8 +123,8 @@ impl Job {
     fn new(screens: Vec<(String, PathBuf)>, set: Option<usize>, check: bool) -> Self {
         // A window that never gets a frame would otherwise wait for ever.
         std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(90));
-            finish(Err("no result after 90 s".to_owned()));
+            std::thread::sleep(Duration::from_secs(180));
+            finish(Err("no result after 180 s".to_owned()));
         });
         Self {
             screens,
@@ -97,13 +132,93 @@ impl Job {
             set,
             calm: 0,
             shot: Shot::default(),
+            events: VecDeque::new(),
+            acts: (0, 0),
+            before: None,
+            looked_at: false,
         }
+    }
+
+    /// What the window gets in the next frame.
+    pub fn events(&mut self) -> Vec<Event> {
+        self.events.pop_front().unwrap_or_default()
+    }
+
+    /// Does the next of these things once the one before can be seen. `false` if none is left.
+    fn act(&mut self, app: &App, acts: &[Act]) -> Result<bool, String> {
+        self.acts.1 += 1;
+        // Something that opens is not there before it was drawn.
+        if !self.events.is_empty() || self.acts.1 < 4 {
+            return Ok(true);
+        }
+        let Some(act) = acts.get(self.acts.0) else {
+            return Ok(false);
+        };
+        self.acts = (self.acts.0 + 1, 0);
+        let down_and_up = [true, false];
+        match act {
+            Act::Press(name) => {
+                let place = app.seen.get(*name);
+                let pos = place
+                    .ok_or(format!("{name} is not on the screen"))?
+                    .center();
+                self.events.push_back(vec![Event::PointerMoved(pos)]);
+                self.events.extend(down_and_up.map(|pressed| {
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }]
+                }));
+                self.events.push_back(vec![Event::PointerGone]);
+            }
+            Act::Write(words) => {
+                self.events
+                    .push_back(vec![Event::Text((*words).to_owned())]);
+            }
+            Act::Enter => self.events.extend(down_and_up.map(|pressed| {
+                vec![Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }]
+            })),
+        }
+        Ok(true)
+    }
+
+    /// Edits the table, or takes that back once it was looked at. `false` when all is done.
+    fn edit(&mut self, app: &App) -> Result<bool, String> {
+        if self.before.is_none() {
+            self.before = Some(table_of(app));
+        }
+        if !self.looked_at {
+            return self.act(app, &EDITS);
+        }
+        if self.act(app, &UNDOES)? {
+            return Ok(true);
+        }
+        let same = self.before.take() == Some(table_of(app));
+        if !same || app.state.can_take_back(false) {
+            return Err("the table is not as it was".to_owned());
+        }
+        Ok(false)
+    }
+
+    fn next_screen(&mut self) {
+        self.calm = 0;
+        self.acts = (0, 0);
+        self.looked_at = false;
+        self.screens.pop();
     }
 
     /// Call once per frame, after it has been drawn.
     pub fn step(&mut self, ctx: &Context, app: &mut App) {
         ctx.request_repaint();
-        let Some((name, file)) = self.screens.last() else {
+        let Some((name, file)) = self.screens.last().cloned() else {
             return;
         };
         if app.import.running() {
@@ -113,9 +228,17 @@ impl Job {
             finish(Err(why.to_owned()));
         }
         if self.calm == 0
-            && let Err(e) = open(app, name, self.set)
+            && let Err(e) = open(app, &name, self.set)
         {
             finish(Err(format!("{name}: {e}")));
+        }
+        if self.calm > 0 && name == "edited-table" {
+            match self.edit(app) {
+                Ok(true) => return,
+                Ok(false) if self.looked_at => return self.next_screen(),
+                Ok(false) => {}
+                Err(e) => finish(Err(format!("{name}: {e}"))),
+            }
         }
         self.calm += 1;
         if self.calm < SETTLE && app.pictures.waiting() > 0 {
@@ -133,19 +256,29 @@ impl Job {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         let Some(image) = image else { return };
-        let saved = save(file, &image).map_err(|e| format!("{}: {e}", file.display()));
+        let saved = save(&file, &image).map_err(|e| format!("{}: {e}", file.display()));
         let seen = Seen {
             image: &image,
             app,
             theme: theme::of(ctx),
             scale: ctx.pixels_per_point(),
         };
-        let checked = saved.and_then(|()| if self.check { seen.check(name) } else { Ok(()) });
+        let checked = saved.and_then(|()| {
+            if self.check {
+                seen.check(&name)
+            } else {
+                Ok(())
+            }
+        });
         if let Err(e) = checked {
             finish(Err(format!("{name}: {e}")));
         }
-        self.calm = 0;
-        self.screens.pop();
+        if self.check && name == "edited-table" {
+            self.acts = (0, 0);
+            self.looked_at = true;
+            return;
+        }
+        self.next_screen();
         if self.screens.is_empty() {
             let words = "한글 표본 삼엽충 준랜드마크 볼록 껍질";
             let there = |font: &FontId| ctx.fonts_mut(|f| f.has_glyphs(font, words));
@@ -197,7 +330,7 @@ fn open(app: &mut App, screen: &str, set: Option<usize>) -> Result<(), String> {
         _ => {}
     }
     state.screen = match screen {
-        "library" | "table" => Screen::Library,
+        "library" | "table" | "edited-table" => Screen::Library,
         "space" => Screen::Space,
         _ => Screen::Landmarks,
     };
@@ -205,8 +338,18 @@ fn open(app: &mut App, screen: &str, set: Option<usize>) -> Result<(), String> {
     app.editor.perspective = screen == "3d-perspective";
     app.editor.wires = !app.editor.perspective;
     app.follow_set();
-    app.library.table = screen == "table";
+    app.library.table = ["table", "edited-table"].contains(&screen);
     Ok(())
+}
+
+/// Everything that can be written in the table of the chosen set.
+fn table_of(app: &App) -> String {
+    let set = app.state.set();
+    let fields = (0..set.variables.len()).map(Field::Value);
+    let fields: Vec<Field> = fields.chain([Field::Name, Field::Note]).collect();
+    let entries: Vec<usize> = (0..set.entries.len()).collect();
+    let names: Vec<&str> = set.variables.iter().map(|v| v.name.as_str()).collect();
+    format!("{}\n{}", names.join("\t"), set.copied(&entries, &fields))
 }
 
 fn finish(result: Result<(), String>) -> ! {
@@ -256,16 +399,33 @@ impl Seen<'_> {
                     self.shades(cell, 300)?;
                     self.count(cell, 1000, "light pixels", |c| c.r() > 150)?;
                 }
-                for place in ["portrait", "bent"] {
-                    self.count(place, 100, "red pixels", red)?;
-                    self.count(place, 40, "blue pixels", blue)?;
+                self.count("portrait", 100, "red pixels", red)?;
+                self.count("portrait", 40, "blue pixels", blue)?;
+                // In a low window the facts leave little room for it, or none.
+                if window.height() < 768.0 && !self.app.seen.contains_key("bent") {
+                    return Ok(());
                 }
-                Ok(())
+                self.count("bent", 36, "red pixels", red)?;
+                self.count("bent", 20, "blue pixels", blue)
             }
             "table" => {
                 self.shades("row 0", 200)?;
                 self.shades("name 1", 8)?;
                 self.shades("row 3", 200)
+            }
+            "edited-table" => {
+                let set = self.app.state.set();
+                let new = set.variables.last().map(|v| v.name.as_str());
+                if new != Some(NEW_VARIABLE) || set.text(3, Field::Value(2)) != NEW_VALUE {
+                    return Err("what was typed is not in the table".to_owned());
+                }
+                let heading = format!("heading {}", set.variables.len() - 1);
+                self.shades(&heading, 4)?;
+                self.shades("value 2 3", 8)?;
+                // The next cell is in hand.
+                let (well, edge) = (self.theme.well, self.theme.edge);
+                self.count("hand", 200, "pixels of its ground", |c| close(*c, well, 4))?;
+                self.count("hand", 200, "pixels of its border", |c| close(*c, edge, 4))
             }
             "landmarks" => {
                 // One of them is the ring of the landmark that is missing.

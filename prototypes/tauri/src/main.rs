@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use modan3_proto_tauri::{
-    Api, Derived, Details, Draft, Overview, Plot, PlotRequest, Shape, ShapeRequest,
+    Api, Changed, Column, Derived, Details, Draft, Edit, Overview, Plot, PlotRequest, Shape,
+    ShapeRequest,
 };
 use modan3_study::{Region, Shelf};
 use tauri::ipc::Response;
@@ -84,6 +85,31 @@ fn pick(
     direction: [f64; 3],
 ) -> Result<Option<[f64; 3]>, String> {
     api.pick(set, specimen, origin, direction)
+}
+
+#[tauri::command(async)]
+fn change(
+    api: State<'_, Api>,
+    set: u64,
+    edit: Edit,
+    kept: Vec<(u64, usize)>,
+) -> Result<Changed, String> {
+    api.change(set, edit, &kept)
+}
+
+#[tauri::command(async)]
+fn back(api: State<'_, Api>, again: bool, kept: Vec<(u64, usize)>) -> Result<Changed, String> {
+    api.back(again, &kept)
+}
+
+#[tauri::command(async)]
+fn copied(
+    api: State<'_, Api>,
+    set: u64,
+    entries: Vec<usize>,
+    fields: Vec<Column>,
+) -> Result<String, String> {
+    api.copied(set, &entries, fields)
 }
 
 /// Pictures and models get a thread each. The commands above share as many as there are
@@ -214,6 +240,9 @@ fn main() {
             derive,
             plot,
             shape,
+            change,
+            back,
+            copied,
             picture,
             mesh,
             pick,

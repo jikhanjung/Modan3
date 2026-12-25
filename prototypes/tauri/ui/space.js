@@ -1,6 +1,6 @@
 // The shape space: axes and groups, the plot, and the shape at a position in it.
 
-import { $, ask, asObject, choice, choose, code, current, edited, lacking, latest, make, meaning, more, state, written } from "./state.js";
+import { $, ask, asObject, choice, choose, code, current, edited, inTurn, lacking, latest, make, meaning, more, sortBy, state, textOf, written } from "./state.js";
 import { DARK, LIGHT, apart, around, beside, casedCurve, casedWires, context, crowded, curvesOf, disc, dots, grid, gridLines, line, lines, mark, markIcon, paint, shape, signColour, tag } from "./draw.js";
 import { chooser, groupMark, titleOf } from "./library.js";
 import { FONT, clipped, nameIn, putName, widthOf } from "./names.js";
@@ -20,14 +20,19 @@ const INSIDE = 14;
 /** How it is before anything is chosen. */
 const fresh = () => ({
   axes: [0, 1],
-  /** The variable that gives the colours. */
-  by: state.set?.grouping ?? null,
+  /** Groups that are not drawn, each by its sign or, without one, by its name: others may come
+   *  and go before it. */
   hidden: new Set(),
+  /** The variable that they are groups of. */
+  of: null,
   /** A place in the plot, or a specimen whose own shape is shown. */
   at: [0, 0],
   specimen: null,
 });
 const view = { ...fresh(), edge: "hull", factor: 1, show: { photograph: true, grid: true, mean: true, moved: true } };
+/** The variable that gives the colours, or null. */
+const by = () => set.by.space;
+const whose = ({ sign, name }) => sign ?? name;
 /** The set that all of this is of, if its shapes can be compared. */
 let set = null;
 let plot = null;
@@ -99,29 +104,31 @@ function axesPanel() {
 
 /** The variable that gives the colours, and its groups. */
 function coloursPanel() {
-  $("#colours").hidden = !set.groupings.length;
-  $("#by").hidden = set.groupings.length < 2;
-  $("#only").hidden = set.groupings.length !== 1;
-  putName($("#only"), set.variables[view.by]?.name ?? "", FONT.text, 170);
-  chooser($("#by"), set.groupings.map((g) => [g.variable, set.variables[g.variable].name]), view.by, (by) => {
-    view.by = by;
-    view.hidden.clear();
+  // One that has been chosen stays, even if it does not sort any more.
+  const sorting = set.variables.filter((v) => v.sorts || v === by());
+  $("#colours").hidden = !sorting.length;
+  $("#by").hidden = sorting.length < 2;
+  $("#only").hidden = sorting.length !== 1;
+  putName($("#only"), by()?.name ?? "", FONT.text, 170);
+  chooser($("#by"), sorting.map((v) => [v, v.name]), by(), (v) => {
+    sortBy(set, "space", v);
+    coloursPanel();
     askPlot();
   });
 }
 /** The name of a group of the plot. Those of all the others are no names of taxa. */
 const groupName = ({ name, sign }, font, room) => {
-  const taxon = view.by !== null && set.variables[view.by].taxon && sign !== null;
+  const taxon = by()?.taxon && sign !== null;
   return nameIn(taxon ? "i" : "span", name, FONT[taxon ? "taxon" : font], room);
 };
 function groupsPanel() {
   $("#groups").replaceChildren(
-    ...plot.groups.map((group, i) => {
+    ...plot.groups.map((group) => {
       const count = group.members.length.toLocaleString("ko");
       const name = groupName(group, "text", 152 - widthOf(count, FONT.text));
-      return check([markIcon(group.sign), name], !view.hidden.has(i), (on) => {
-        if (on) view.hidden.delete(i);
-        else view.hidden.add(i);
+      return check([markIcon(group.sign), name], !view.hidden.has(whose(group)), (on) => {
+        if (on) view.hidden.delete(whose(group));
+        else view.hidden.add(whose(group));
         drawPlot();
       }, make("span", { className: "end" }, count));
     }),
@@ -171,10 +178,18 @@ const still = (now) => now === set && now === state.set;
 const askPlot = latest(async () => {
   const now = set;
   if (!now || !still(now)) return;
+  if (view.of !== by()) {
+    view.of = by();
+    view.hidden.clear();
+  }
   const { w, h } = box();
-  const made = await ask("plot", now, { request: { axes: view.axes, by: view.by, size: [w, h] } });
+  // After the changes of the table that are on their way.
+  const made = await inTurn(() => ask("plot", now, { request: { axes: view.axes, by: now.by.space && now.variables.indexOf(now.by.space), size: [w, h] } }));
   if (!still(now)) return;
   plot = made;
+  // Another group may get the sign of one that is gone.
+  const there = plot.groups.map(whose);
+  for (const group of view.hidden) if (!there.includes(group)) view.hidden.delete(group);
   if (view.specimen !== null) view.at = plot.points[plot.members.indexOf(view.specimen)];
   groupsPanel();
   drawPlot();
@@ -188,7 +203,7 @@ function drawPlot() {
   const place = onPlot(view.at);
   drawAxes(g, area, place);
 
-  const shown = plot.groups.map((group, i) => ({ ...group, i })).filter(({ i }) => !view.hidden.has(i));
+  const shown = plot.groups.filter((group) => !view.hidden.has(whose(group)));
   const borders = shown
     .filter((group) => view.edge && group[view.edge].length > 2)
     .map((group) => {
@@ -380,7 +395,7 @@ function nameBorders(g, area, borders, points, taken) {
   for (const border of borders) {
     // Only of the variables: without one there is a single group without a name.
     if (!border.name) continue;
-    const font = border.sign !== null && set.variables[view.by].taxon ? FONT.taxon : FONT.text;
+    const font = border.sign !== null && by()?.taxon ? FONT.taxon : FONT.text;
     const name = clipped(border.name, font, 160);
     const w = widthOf(name, font) + 18;
     const others = borders.filter((b) => b !== border);
@@ -410,8 +425,8 @@ function nameBorders(g, area, borders, points, taken) {
 /** The specimen under the pointer, as an index into the points of the plot. */
 function under(x, y) {
   let [best, least] = [null, 10];
-  plot?.groups.forEach((group, i) => {
-    if (view.hidden.has(i)) return;
+  plot?.groups.forEach((group) => {
+    if (view.hidden.has(whose(group))) return;
     for (const m of group.members) {
       const [px, py] = onPlot(plot.points[m]);
       const d = Math.hypot(px - x, py - y);
@@ -428,9 +443,8 @@ function hover(m) {
   tip.hidden = m === null;
   if (m === null) return;
   const s = set.specimens[plot.members[m]];
-  const value = view.by === null ? null : s.values[view.by];
-  const { values, taxon } = set.variables[view.by] ?? {};
-  tip.replaceChildren(make("b", {}, s.name), ...(value === null ? [] : [make(taxon ? "i" : "span", {}, values[value])]));
+  const value = textOf(s, by());
+  tip.replaceChildren(make("b", {}, s.name), ...(value ? [make(by().taxon ? "i" : "span", {}, value)] : []));
   const [x, y] = onPlot(plot.points[m]);
   const left = x + 14 + tip.offsetWidth > PLOT.clientWidth ? x - 14 - tip.offsetWidth : x + 14;
   Object.assign(tip.style, { left: `${left}px`, top: `${Math.max(4, y - 40)}px` });
@@ -516,7 +530,7 @@ function words() {
   const s = view.specimen === null ? null : set.specimens[view.specimen];
   const factor = view.factor > 1 ? make("small", {}, `${view.factor}배로 과장`) : "";
   const room = $("#shape-head").clientWidth - 32;
-  $("#shape-head h1").replaceChildren(...(s ? titleOf(s, view.by, room) : ["이 자리의 형상"]), factor);
+  $("#shape-head h1").replaceChildren(...(s ? titleOf(s, by(), room) : ["이 자리의 형상"]), factor);
   const [x, y] = view.axes.map((axis, i) => `PC${axis + 1} ${written(view.at[i], 3)}`);
   $("#shape-head p").textContent = `${x}, ${y}, 평균과의 거리 ${written(bent.distance, 3)}`;
   const { name, lacks } = current();
@@ -540,7 +554,7 @@ function words() {
       .slice(0, 3)
       .map(([i, distance]) => {
         const other = set.specimens[i];
-        const group = groupMark(other, view.by, 0).slice(0, 1);
+        const group = groupMark(other, by(), 0).slice(0, 1);
         const name = nameIn("b", other.name, FONT.bold, near - BESIDE_NAME, 2);
         const row = make("button", { className: "row" }, ...group, name, make("span", { className: "end" }, written(distance, 3)));
         row.addEventListener("click", () => choose(other));
@@ -589,8 +603,8 @@ export function refresh() {
     PAGE.classList.add("waiting");
     Object.assign(view, fresh());
     if (set) {
+      sortBy(set, "space", set.grouping);
       axesPanel();
-      coloursPanel();
       const layers = { photograph: set.specimens.some((s) => s.picture), grid: !set.solid };
       for (const [layer, there] of Object.entries(layers)) $(`#layers [data-layer=${layer}]`).hidden = !there;
     }
@@ -598,6 +612,8 @@ export function refresh() {
   PAGE.classList.toggle("without", !set);
   $("#space .nothing").textContent = state.set.specimens.length ? state.set.why ?? "" : "표본이 없습니다.";
   if (!set) return;
+  // The table may have been changed.
+  coloursPanel();
   if (current().analysed) view.specimen = current().index;
   // One that is not in the analysis has no shape to show: then it is the mean.
   else if (view.specimen !== null) Object.assign(view, { specimen: null, at: [0, 0] });
@@ -605,7 +621,7 @@ export function refresh() {
 }
 export function changed(what, s) {
   if (PAGE.hidden) return;
-  if (what === "chosen") refresh();
+  if (what === "chosen" || (what === "table" && s === state.set)) refresh();
   if (!plot || !bent) return;
   if (what === "repaint") drawPlot();
   if (what === "repaint" || (what === "picture" && s === bent.source)) drawShape();

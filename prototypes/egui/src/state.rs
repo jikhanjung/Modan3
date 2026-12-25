@@ -1,12 +1,12 @@
 //! What the window works on, without drawing anything: the data sets, what is chosen, and every
-//! change to landmarks and curves with its undoing.
+//! change with its undoing. Landmarks and curves have a list of their changes, tables another.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 
 use modan3_core::curve::resample;
 use modan3_core::efa::{Efa, Normalization};
-use modan3_study::{Entry, Mark, Set, points};
+use modan3_study::{Change, Done, Entry, Ledger, Mark, Set, points};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Screen {
@@ -73,10 +73,12 @@ pub struct State {
     /// The curve in hand.
     pub curve: Option<usize>,
     pub harmonics: usize,
-    /// How often a name or a note was changed.
+    /// How often a table was changed: names, notes, values and variables.
     pub words: u64,
     undo: Vec<Step>,
     redo: Vec<Step>,
+    /// The changes of the tables.
+    ledger: Ledger,
 }
 
 /// What the screens ask about a specimen.
@@ -134,6 +136,7 @@ impl State {
             words: 0,
             undo: Vec::new(),
             redo: Vec::new(),
+            ledger: Ledger::default(),
         };
         state.set = state.first_with_specimens().unwrap_or(0);
         state.mark = state.first();
@@ -153,6 +156,7 @@ impl State {
         let known = &self.views;
         self.undo.retain(|s| known.contains_key(&s.set));
         self.redo.retain(|s| known.contains_key(&s.set));
+        self.ledger.retain(|id| known.contains_key(&id));
         let kept = self.sets.iter().position(|s| s.id == now);
         let first = self.first_with_specimens().unwrap_or(0);
         match kept {
@@ -466,6 +470,33 @@ impl State {
             let back = self.exchange(step);
             self.undo.push(back);
         }
+    }
+
+    /// Changes the table of a set. An error is for the user. The caller has to tell all who
+    /// remember a variable where it is now.
+    pub fn change(&mut self, set: u64, change: Change) -> Result<Option<Done>, String> {
+        let Some(set) = self.sets.iter_mut().find(|s| s.id == set) else {
+            return Ok(None);
+        };
+        let done = self.ledger.change(set, change)?;
+        self.words += u64::from(done.is_some());
+        Ok(done)
+    }
+
+    /// Whether there is a change of a table to take back, or one to do `again`.
+    pub fn can_take_back(&self, again: bool) -> bool {
+        self.ledger.next(again).is_some()
+    }
+
+    /// Takes the last change of a table back, or does it `again`, and goes to its set. The caller
+    /// has the same to do as after [`State::change`].
+    pub fn take_back(&mut self, again: bool) -> Option<Done> {
+        let id = self.ledger.next(again)?;
+        let set = self.sets.iter().position(|s| s.id == id)?;
+        self.choose_set(set);
+        let done = self.ledger.back(&mut self.sets[set], again)?;
+        self.words += 1;
+        Some(done)
     }
 
     /// Goes to the specimen of a step, so that the user sees what changes.

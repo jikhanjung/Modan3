@@ -42,10 +42,10 @@ wall; own database with a newly designed schema and a read-only Modan2 importer.
   at its middle): two points that close fold the deformation grid. Found with the demo data.
 - Results that Modan2 has saved are counted but not taken over. Decide whether to show them, to compute
   them again, or to say so when a library is imported.
-- Editing variables (sex and so on), which the user looked for in alpha.3: both prototypes only show them;
-  only name and note can be changed there. The core can already add, rename, remove and reorder variables and
-  set values; the real GUI needs values that are edited in the table, and the list of variables of a set.
-  Modan2 has both.
+- What is edited in the prototypes is not saved. The core can write names, notes, variables and values to a
+  library; the prototypes keep everything in memory. Needed before any syncing (devlog P03).
+- Editing the table (devlog 009): not tried yet with a real Korean input method, with a real spreadsheet on the
+  other side of the clipboard, and in the web views of Windows and macOS.
 - Specimens with a missing landmark: Modan2 estimates it, Modan3 leaves the specimen out, so the components
   of such a set differ (devlog 007). Goes with missing-landmark estimation (M2).
 - `data` of a long-used Modan2 holds files that no specimen refers to. The import leaves them out
