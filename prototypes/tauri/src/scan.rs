@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use modan3_core::mesh::Mesh;
+use modan3_study::eye_distance;
 
 use crate::Result;
 
@@ -10,11 +11,13 @@ pub struct Scan {
     mesh: Arc<Mesh>,
     centre: [f64; 3],
     radius: f64,
+    /// Where it is looked at from in perspective, in radii from its centre.
+    eye: f64,
 }
 
 impl Scan {
     pub fn new(mesh: Arc<Mesh>) -> Result<Self> {
-        let (centre, radius) = bounds(&mesh);
+        let (centre, radius, sides) = bounds(&mesh);
         let far = centre.iter().fold(0.0_f64, |far, v| far.max(v.abs()));
         // Smaller than that is what rounding leaves of one place.
         if !(radius.is_finite() && radius > 1e-12 * far) {
@@ -24,20 +27,22 @@ impl Scan {
             mesh,
             centre,
             radius,
+            eye: eye_distance(sides, radius),
         })
     }
 
-    /// Little-endian: vertex count and index count (u32), centre and radius (f64), then
-    /// position, normal and hollowness (f32) of each vertex, then the indices (u32).
+    /// Little-endian: vertex count and index count (u32), centre, radius and distance of the
+    /// eye (f64), then position, normal and hollowness (f32) of each vertex, then the indices
+    /// (u32).
     pub fn bytes(&self) -> Vec<u8> {
         let indices = self.mesh.triangles().as_flattened();
         let normals = self.mesh.normals();
         let hollow = hollows(&self.mesh, &normals);
-        let mut out = Vec::with_capacity(40 + 28 * normals.len() + 4 * indices.len());
+        let mut out = Vec::with_capacity(48 + 28 * normals.len() + 4 * indices.len());
         for n in [normals.len(), indices.len()] {
             out.extend((n as u32).to_le_bytes());
         }
-        for v in self.centre.iter().chain([&self.radius]) {
+        for v in self.centre.iter().chain([&self.radius, &self.eye]) {
             out.extend(v.to_le_bytes());
         }
         for ((v, n), h) in self.mesh.vertices().iter().zip(&normals).zip(hollow) {
@@ -62,19 +67,21 @@ impl Scan {
     }
 }
 
-/// Centre and radius of what is seen: some files also hold vertices that no face uses.
-fn bounds(mesh: &Mesh) -> ([f64; 3], f64) {
+/// Centre and radius of what is seen, and the sides of the box around it: some files also hold
+/// vertices that no face uses.
+fn bounds(mesh: &Mesh) -> ([f64; 3], f64, [f64; 3]) {
     let used = || {
         let corners = mesh.triangles().as_flattened().iter();
         corners.map(|i| mesh.vertices()[*i as usize])
     };
-    let end = |k: usize, pick: fn(f64, f64) -> f64| used().map(|v| v[k]).reduce(pick);
-    let centre = [0, 1, 2].map(|k| {
-        let (low, high) = (end(k, f64::min), end(k, f64::max));
-        low.zip(high).map_or(f64::NAN, |(a, b)| (a + b) / 2.0)
-    });
+    let ends = |pick: fn(f64, f64) -> f64| {
+        [0, 1, 2].map(|k| used().map(|v| v[k]).reduce(pick).unwrap_or(f64::NAN))
+    };
+    let (low, high) = (ends(f64::min), ends(f64::max));
+    let centre = [0, 1, 2].map(|k| (low[k] + high[k]) / 2.0);
     let from_centre = |v: [f64; 3]| (0..3).map(|k| (v[k] - centre[k]).powi(2)).sum::<f64>();
-    (centre, used().map(from_centre).fold(0.0, f64::max).sqrt())
+    let radius = used().map(from_centre).fold(0.0, f64::max).sqrt();
+    (centre, radius, [0, 1, 2].map(|k| high[k] - low[k]))
 }
 
 /// How far each vertex lies below its neighbours, in edge lengths: furrows are shaded
@@ -131,6 +138,7 @@ mod tests {
         let plain = scan(1.0, "\n").ok().unwrap();
         let stray = scan(1.0, "v 5000 5000 5000\n").ok().unwrap();
         assert_eq!((plain.centre, plain.radius), (stray.centre, stray.radius));
+        assert_eq!(plain.eye, stray.eye);
         assert!(scan(1e-9, "\n").is_ok() && scan(1e9, "\n").is_ok());
         assert!(scan(0.0, "\n").is_err() && scan(1e200, "\n").is_err());
     }
@@ -143,14 +151,16 @@ mod tests {
         let int = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let float = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         assert_eq!((int(0), int(4)), (4, 6));
-        assert_eq!(bytes.len(), 40 + 28 * 4 + 4 * 6);
+        assert_eq!(bytes.len(), 48 + 28 * 4 + 4 * 6);
         assert_eq!(bytes[8..16], 12.0_f64.to_le_bytes());
         assert_eq!(bytes[32..40], scan.radius.to_le_bytes());
+        // Twice the longest side of the box, in radii.
+        assert_eq!(bytes[40..48], (12.0 / scan.radius).to_le_bytes());
         // The second vertex, then the last index.
-        assert!((f64::from(float(40 + 28)) - 2.0 / scan.radius).abs() < 1e-6);
+        assert!((f64::from(float(48 + 28)) - 2.0 / scan.radius).abs() < 1e-6);
         assert_eq!(int(bytes.len() - 4), 3);
         for v in 0..4 {
-            let n = [3, 4, 5].map(|k| f64::from(float(40 + 28 * v + 4 * k)));
+            let n = [3, 4, 5].map(|k| f64::from(float(48 + 28 * v + 4 * k)));
             assert!((n.iter().map(|c| c * c).sum::<f64>() - 1.0).abs() < 1e-5);
         }
     }

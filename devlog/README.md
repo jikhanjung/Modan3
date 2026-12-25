@@ -17,3 +17,4 @@ plans. `author` is the lower-case account name, `title` English snake_case, numb
 - [20261224_jikhanjung_005_design.md](20261224_jikhanjung_005_design.md): design reviewed as a whole, `docs/design.md`, both prototypes rebuilt to it
 - [20261224_jikhanjung_006_egui_window_on_windows.md](20261224_jikhanjung_006_egui_window_on_windows.md): first run on a real desktop: egui did not open on Windows 11; Direct3D 12 first, failures are shown
 - [20261224_jikhanjung_007_real_modan2_libraries.md](20261224_jikhanjung_007_real_modan2_libraries.md): both prototypes open real Modan2 libraries; the importer compared with an original; repository made public
+- [20261225_jikhanjung_008_orthographic_and_perspective.md](20261225_jikhanjung_008_orthographic_and_perspective.md): does a specimen deform when turned? alpha.3 and Modan2 measured; switch between orthographic and perspective

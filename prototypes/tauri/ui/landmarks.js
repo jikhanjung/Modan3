@@ -114,7 +114,8 @@ function foot(wait) {
   const longest = CANVAS.clientWidth < 620 ? 70 : 120;
   const { width, text } = wait ? { width: 0, text: "" } : scaleBar(longest);
   zoomText(`${Math.round(percent())}%`);
-  const now = [key, wait, width, text].join();
+  const scaleless = is3d() && solid.perspective;
+  const now = [key, wait, width, text, scaleless].join();
   if (now === footFor) return;
   footFor = now;
   if (key !== hintFor || wait) {
@@ -123,6 +124,8 @@ function foot(wait) {
   }
   $("#scale span").style.width = `${width}px`;
   $("#scale small").textContent = text;
+  // In perspective it would be right for one depth only. Its room stays, so that nothing moves.
+  $("#scale").style.visibility = scaleless ? "hidden" : "";
   // As wide as its longest bar, so that nothing moves while one zooms.
   $("#scale").style.width = `${longest + 10 + widthOf(text, FONT.small)}px`;
   makeRoom(Boolean(wait));
@@ -402,7 +405,7 @@ function page() {
   $("#show-wire").hidden = !s.set.edges;
   // Four small views have the number of what is in hand anyway, and room for no others.
   $("#show-numbers").hidden = solidNow && solid.four;
-  $("#views").hidden = !solidNow;
+  $("#projection").hidden = $("#views").hidden = !solidNow;
   $("#fit").title = solidNow ? "처음 방향으로" : "창에 맞춤";
   $("#fit").setAttribute("aria-label", $("#fit").title);
   curveRows.forEach((r) => r.update());
@@ -632,6 +635,10 @@ export function start() {
     fold(!PAGE.classList.contains("narrow"));
     resized();
   });
+  choice($("#projection"), [[false, "직교"], [true, "원근"]], false, (perspective) => {
+    solid.perspective = perspective;
+    draw();
+  });
   choice($("#views"), [[false, "한 뷰"], [true, "네 뷰"]], false, (four) => {
     solid.four = four;
     forget();
@@ -711,4 +718,4 @@ export function resized() {
   showRow(hand.landmark);
 }
 /** For the self-test. */
-export const inside = { frames, solid, flat, onScreen, inFrame, isHidden };
+export const inside = { frames, solid, flat, onScreen, inFrame, inPlane, isHidden };

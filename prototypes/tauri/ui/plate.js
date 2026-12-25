@@ -16,7 +16,7 @@ export const show = { numbers: true, wire: true, curves: true };
 /** The picture on the canvas: pixels of the screen per unit, its corner, the zoom at which the
  *  specimen fits, and whether it is to be fitted into the canvas, of which size it was then. */
 export const flat = { zoom: 1, at: [0, 0], whole: 1, fitted: true, size: "" };
-export const solid = { rotation: turn(0, 0), zoom: 1, pan: [0, 0], four: false };
+export const solid = { rotation: turn(0, 0), zoom: 1, pan: [0, 0], four: false, perspective: false };
 /** The front, two sides and a slanted view, turned together. */
 const SIDES = [turn(0, 0), turn(-Math.PI / 2, 0), turn(0, -Math.PI / 2), turn(-0.6, -0.8)];
 const BETWEEN = 2;
@@ -77,11 +77,12 @@ export function frames() {
   // Leaves room for the numbers here too.
   const scale = Math.max(20, Math.min(w, h) / 2 - 28) * solid.zoom;
   const rotation = s.view ? multiply(solid.rotation, s.view) : solid.rotation;
+  const eye = solid.perspective ? ball(s).eye : Infinity;
   return Array.from({ length: n * n }, (_, i) => ({
     x: (i % n) * (w + BETWEEN),
     y: Math.floor(i / n) * (h + BETWEEN),
     side: SIDES[i],
-    camera: new Camera(multiply(SIDES[i], rotation), scale, w, h, solid.pan),
+    camera: new Camera(multiply(SIDES[i], rotation), scale, w, h, solid.pan, eye),
   }));
 }
 export const frameAt = (x, y) =>
@@ -297,9 +298,9 @@ function paintLoupe() {
   if (is3d()) {
     const times = 4;
     const f = frameAt(...at);
-    const { rotation, scale, width, height, pan } = f.camera;
+    const { rotation, scale, width, height, pan, eye } = f.camera;
     const from = [at[0] - f.x - width / 2 - pan[0], at[1] - f.y - height / 2 - pan[1]];
-    const near = new Camera(rotation, scale * times, g.w, g.h, from.map((v) => -v * times));
+    const near = new Camera(rotation, scale * times, g.w, g.h, from.map((v) => -v * times), eye);
     places = s.landmarks.map((p) => p && near.project(normal(s, p)));
     if (ready(s)) paintMesh(g, 0, 0, s, near);
     else casedWires(g, s.set, places);

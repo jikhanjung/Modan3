@@ -7,6 +7,7 @@ mod files;
 mod set;
 mod shelf;
 mod study;
+mod view;
 
 pub use demo::{demo, opened};
 pub use files::{Model, Picture};
@@ -16,3 +17,4 @@ pub use set::{
 };
 pub use shelf::{Opening, Outcome, Progress, Report, Shelf};
 pub use study::{At, Study};
+pub use view::eye_distance;

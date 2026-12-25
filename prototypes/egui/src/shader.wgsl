@@ -1,4 +1,9 @@
-struct Camera { view: mat4x4<f32>, rotation: mat4x4<f32> };
+struct Camera {
+    view: mat4x4<f32>,
+    rotation: mat4x4<f32>,
+    // Where it is once the model is turned; infinitely far away if w is 0.
+    eye: vec4<f32>,
+};
 @group(0) @binding(0) var<uniform> camera: Camera;
 
 struct Out {
@@ -7,6 +12,7 @@ struct Out {
     @location(1) relief: f32,
     @location(2) color: vec4<f32>,
     @location(3) place: vec3<f32>,
+    @location(4) viewer: vec3<f32>,
 };
 
 @vertex
@@ -27,6 +33,7 @@ fn vs_main(
     out.position = camera.view * vec4<f32>(local + placement.xyz, 1.0);
     out.normal = (camera.rotation * vec4<f32>(normal, 0.0)).xyz;
     out.place = (camera.rotation * vec4<f32>(local + placement.xyz, 0.0)).xyz;
+    out.viewer = camera.eye.xyz - camera.eye.w * out.place;
     out.relief = relief;
     out.color = color;
     return out;
@@ -41,7 +48,7 @@ fn fs_main(in: Out) -> @location(0) vec4<f32> {
     // the model the smooth normal alone cannot tell; the triangle has to agree.
     var n = normalize(in.normal);
     let face = cross(dpdx(in.place), dpdy(in.place));
-    if n.z < 0.0 && dot(n, face) * face.z < 0.0 {
+    if dot(n, in.viewer) < 0.0 && dot(n, face) * dot(face, in.viewer) < 0.0 {
         n = -n;
     }
     // Whitened like the photographs, with the light from the upper left.

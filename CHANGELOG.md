@@ -6,6 +6,11 @@ convention: breaking changes bump MINOR.
 
 ## [Unreleased]
 
+### Added
+
+- 3D views can be switched between orthographic and perspective ("직교 / 원근" above the model). They start
+  orthographic. The perspective is as strong as Modan2's at first, but does not change with the zoom.
+
 ## [0.0.1-alpha.3] - 2026-12-24
 
 The third test build for choosing the GUI toolkit, still not an application to work with. Both

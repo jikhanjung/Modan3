@@ -43,6 +43,9 @@ pub struct Look {
     /// How the photograph lay when it came to rest last, and since when.
     rest: Option<(Map, f64)>,
     pub camera: Camera,
+    /// Whether what is farther away looks smaller. It stays as chosen for every specimen, and
+    /// each view gets the eye from it.
+    pub perspective: bool,
     /// The views turn and grow together, but each has its own place.
     pans: [Vec2; 4],
     /// Around the landmarks of a specimen in space without a model.
@@ -55,7 +58,7 @@ pub struct Look {
     expected: Option<Expected>,
     pub four: bool,
     numbers: bool,
-    wires: bool,
+    pub wires: bool,
     curves: bool,
     strip: bool,
     hold: Option<Hold>,
@@ -111,6 +114,7 @@ impl Default for Look {
             bare: false,
             expected: None,
             camera: Camera::default(),
+            perspective: false,
             pans: [Vec2::ZERO; 4],
             of: (0, 0),
             four: false,
@@ -134,6 +138,7 @@ impl Default for Look {
 const UNIT: Ball = Ball {
     centre: [0.0; 3],
     radius: 1.0,
+    eye: 4.0,
 };
 const RAIL: f32 = 72.0;
 const FOOT: f32 = 48.0;
@@ -141,6 +146,8 @@ const FOOT: f32 = 48.0;
 const REACH: f32 = 12.0;
 /// Radius of a landmark, and of the ring around the one in hand with its rim.
 const DOT: f32 = 4.5;
+/// Radius of a landmark where there are four views.
+pub const DOT_OF_FOUR: f32 = 3.75;
 const RING: f32 = 12.0;
 /// Rows of the list of landmarks.
 const ROW: f32 = 28.0;
@@ -225,11 +232,14 @@ impl App {
                 ];
             }
         } else if bare {
-            let (centre, radius) = sketch::middle(entry);
-            look.ball = if radius.is_normal() {
-                Ball { centre, radius }
+            let ball = sketch::ball(entry);
+            look.ball = if ball.radius.is_normal() {
+                ball
             } else {
-                Ball { centre, ..UNIT }
+                Ball {
+                    centre: ball.centre,
+                    ..UNIT
+                }
             };
             look.camera = look.camera.turned(sketch::side(set, entry));
         }
@@ -312,15 +322,19 @@ impl App {
         let set = self.state.set();
         let solid = set.solid();
         let (curved, wired) = (!set.curves.is_empty(), !set.edges.is_empty());
-        if solid {
-            let views = ["한 뷰", "네 뷰"];
-            let mut four = usize::from(self.editor.four);
-            let width = widgets::segmented_width(ui, &views);
-            widgets::segmented(ui, pos2(end - width, y), None, &views, &mut four);
-            self.editor.four = four == 1;
-            end -= width + 20.0;
-        }
         let look = &mut self.editor;
+        if solid {
+            for (names, second) in [
+                (["한 뷰", "네 뷰"], &mut look.four),
+                (["직교", "원근"], &mut look.perspective),
+            ] {
+                let mut chosen = usize::from(*second);
+                let width = widgets::segmented_width(ui, &names);
+                widgets::segmented(ui, pos2(end - width, y), None, &names, &mut chosen);
+                *second = chosen == 1;
+                end -= width + 20.0;
+            }
+        }
         // Four views have no numbers anyway.
         let four = solid && look.four;
         for (name, on, used) in [
@@ -341,7 +355,7 @@ impl App {
         let place = widgets::width(p, &count, regular(BODY)) + 12.0;
         let name = &self.state.item().name;
         let whole = widgets::width(p, name, strong(BODY));
-        let least = if end - x > place + 160.0 { place } else { 0.0 };
+        let least = if end - x > place + 110.0 { place } else { 0.0 };
         let room = (end - x - 8.0 - least).max(0.0);
         let at_name = pos2(x, y);
         let font = strong(BODY);
@@ -361,7 +375,7 @@ impl App {
                 x += wide;
             }
         }
-        if self.state.set().entries.len() > 1 && end - x > place {
+        if self.state.set().entries.len() > 1 && (least > 0.0 || end - x > place) {
             text(p, pos2(x, y), Align::Min, count, regular(BODY), t.quiet);
         }
     }
@@ -948,7 +962,7 @@ impl App {
 
     /// Rectangles of the views and the sides they are seen from: from above, below that from
     /// behind and beside it from the right, as in a technical drawing, and one at an angle.
-    fn views(&self, canvas: Rect) -> Vec<(Rect, Quat)> {
+    pub fn views(&self, canvas: Rect) -> Vec<(Rect, Quat)> {
         if !self.editor.four {
             return vec![(canvas, Quat::IDENTITY)];
         }
@@ -967,11 +981,13 @@ impl App {
         ]
     }
 
-    fn camera(&self, view: usize, side: Quat) -> Camera {
-        let pan = self.editor.pans[view];
+    /// How a view shows a specimen that lies like this.
+    pub fn camera(&self, view: usize, side: Quat, ball: Ball) -> Camera {
+        let look = &self.editor;
         Camera {
-            pan,
-            ..self.editor.camera
+            pan: look.pans[view],
+            eye: look.perspective.then_some(ball.eye as f32),
+            ..look.camera
         }
         .turned(side)
     }
@@ -1021,12 +1037,12 @@ impl App {
         let facing = self.facing(solid.as_deref());
         let marks = self.state.item().landmarks.clone();
         let factor = crowded(marks.len());
-        let dot = factor * if four { 3.75 } else { DOT };
+        let dot = factor * if four { DOT_OF_FOUR } else { DOT };
         for (v, (rect, side)) in views.into_iter().enumerate() {
-            let camera = self.camera(v, side);
+            let camera = self.camera(v, side, ball);
             self.seen.insert(format!("view {v}"), rect);
             let p = ui.painter().with_clip_rect(rect);
-            let front = |m: usize| facing.get(m).is_none_or(|n| seen(&camera, *n));
+            let front = |m: usize| in_front(&camera, ball, &marks[m], facing.get(m));
             let place = |mark: &Mark| {
                 let at = camera.project(ball.to_unit(mark.at()?), rect.size());
                 Some(rect.min + at)
@@ -1054,8 +1070,16 @@ impl App {
                     draw::small_dot(&p, *at, dot, LANDMARK_ON_MOUNT, 1.0);
                 }
             }
-            if let (Some(place), 0) = (middle_of_a_line(edges, &dots), v) {
-                self.seen.insert("wire".to_owned(), place);
+            if v == 0 {
+                if let Some(place) = middle_of_a_line(edges, &dots) {
+                    self.seen.insert("wire".to_owned(), place);
+                }
+                for (m, at) in dots.iter().enumerate() {
+                    if let Some(at) = at {
+                        let place = Rect::from_center_size(*at, Vec2::splat(24.0));
+                        self.seen.insert(format!("mark {m}"), place);
+                    }
+                }
             }
             let crowd = Crowd {
                 dots,
@@ -1093,8 +1117,8 @@ impl App {
         facing: &[Vec3],
     ) {
         let (rect, size) = (r.rect, r.rect.size());
-        let camera = self.camera(v, side);
         let ball = solid.map_or(self.editor.ball, |s| s.ball);
+        let camera = self.camera(v, side, ball);
         if let Some(at) = r.hover_pos()
             && let Some(factor) = zoom_wish(ui)
         {
@@ -1103,7 +1127,7 @@ impl App {
         let marks = self.state.item().landmarks.iter().enumerate();
         let spots: Vec<Option<Pos2>> = marks
             .map(|(m, mark)| {
-                let front = facing.get(m).is_none_or(|n| seen(&camera, *n));
+                let front = in_front(&camera, ball, mark, facing.get(m));
                 let at = ball.to_unit(mark.at().filter(|_| front)?);
                 Some(rect.min + camera.project(at, size))
             })
@@ -1182,7 +1206,8 @@ impl App {
                 .mark
                 .and_then(|m| self.state.item().landmarks.get(m)?.at());
             if let Some(at) = held {
-                let at = self.camera(v, side).project(ball.to_unit(at), size);
+                let camera = self.camera(v, side, ball);
+                let at = camera.project(ball.to_unit(at), size);
                 self.editor.aim = Some(Aim::Model(v, at, size));
             }
         }
@@ -1211,7 +1236,7 @@ impl App {
         let (Some(solid), Some(at)) = (self.chosen_model().ready(), at) else {
             return;
         };
-        let camera = self.camera(0, Quat::IDENTITY);
+        let camera = self.camera(0, Quat::IDENTITY, solid.ball);
         let to = camera.project(solid.ball.to_unit(at), size) + by;
         // Along the edge of the model a step can lead beside it: then a little further in.
         let inwards = (size / 2.0 + camera.pan - to).normalized();
@@ -1249,7 +1274,12 @@ impl App {
 
         let mut x = all.right() - PAD;
         let mut factor = None;
-        let whole = widgets::icon_button(ui, pos2(x - 8.0, y), Icon::Fit, "창에 맞춤", true);
+        let name = if solid {
+            "처음 방향으로"
+        } else {
+            "창에 맞춤"
+        };
+        let whole = widgets::icon_button(ui, pos2(x - 8.0, y), Icon::Fit, name, true);
         if whole.clicked() {
             self.whole();
         }
@@ -1294,10 +1324,16 @@ impl App {
                 (None, false) => [format!("{number} px"), number],
                 (None, true) => [format!("{number} (단위 없음)"), number],
             };
-            let p = ui.painter();
+            // In perspective every depth has a scale of its own. The room stays free, or the words
+            // on the left would change with the view.
+            let shown = !(solid && self.editor.perspective);
+            let mut p = ui.painter().clone();
+            if !shown {
+                p.set_invisible();
+            }
             // What to do next needs more room than the unit.
             let words = &words[usize::from(nothing && all.width() < 640.0)];
-            let r = text(p, pos2(x, y), Align::Max, words, regular(SMALL), t.quiet);
+            let r = text(&p, pos2(x, y), Align::Max, words, regular(SMALL), t.quiet);
             let end = r.left() - 8.0;
             let start = end - (length * scale) as f32;
             let stroke = Stroke::new(1.5, t.text);
@@ -1305,8 +1341,10 @@ impl App {
             for x in [start, end] {
                 p.vline(x, y - 4.0..=y + 4.0, stroke);
             }
-            self.seen
-                .insert("scale".to_owned(), r.with_min_x(start - 1.0));
+            if shown {
+                let place = r.with_min_x(start - 1.0);
+                self.seen.insert("scale".to_owned(), place);
+            }
             x = start - 16.0;
         }
         self.next_step(ui, all.with_max_x(x).with_min_x(all.left() + PAD));
@@ -1520,12 +1558,12 @@ impl App {
                     .views(Rect::from_min_size(Pos2::ZERO, size))
                     .get(v)
                     .map_or(Quat::IDENTITY, |v| v.1);
-                let mut camera = self.camera(v, side);
+                let ball = self.ball().unwrap_or(self.editor.ball);
+                let mut camera = self.camera(v, side, ball);
                 camera.pan = LARGER * (camera.pan - (at - size / 2.0));
                 camera.zoom *= LARGER * size.min_elem() / glass.size().min_elem();
                 let item = self.state.selected();
                 if !self.model(ui, glass, ("glass", 0, 0), item, camera, &[], 1.0) {
-                    let ball = self.editor.ball;
                     let at = marks.iter().map(|m| {
                         let at = camera.project(ball.to_unit(m.at()?), glass.size());
                         Some(glass.min + at)
@@ -1892,9 +1930,15 @@ fn middle_of_a_line(edges: &[[usize; 2]], at: &[Option<Pos2>]) -> Option<Rect> {
     Some(Rect::from_center_size(a.lerp(b, 0.5), Vec2::splat(8.0)))
 }
 
-/// Whether the surface faces the viewer. Landmarks on the very edge count as seen.
-fn seen(camera: &Camera, normal: Vec3) -> bool {
-    (camera.rotation * normal).z > -0.5
+/// Whether a landmark is on the side of the model that the viewer sees, if the surface faces
+/// this way there. Landmarks on the very edge count as seen, and so does everything without a
+/// surface.
+fn in_front(camera: &Camera, ball: Ball, mark: &Mark, normal: Option<&Vec3>) -> bool {
+    let (Some(normal), Some(at)) = (normal, mark.at()) else {
+        return true;
+    };
+    let viewer = camera.viewer(ball.to_unit(at));
+    (camera.rotation * *normal).dot(viewer) > -0.5
 }
 
 fn handles(p: &Painter, points: &[Pos2], radius: f32, color: Color32) {
@@ -1927,4 +1971,39 @@ struct Crowd {
 fn zoom_wish(ui: &Ui) -> Option<f32> {
     let factor = ui.input(|i| (i.smooth_scroll_delta().y * 0.004).exp() * i.zoom_delta());
     (factor != 1.0).then_some(factor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_landmark_is_hidden_if_the_surface_turns_away_from_the_eye() {
+        let rotation = Quat::from_rotation_y(0.8) * Quat::from_rotation_x(-0.5);
+        let ball = Ball { eye: 2.4, ..UNIT };
+        // Far to the right, where the eye looks at it from the left.
+        let mark = Mark::At(
+            (rotation.inverse() * (0.9 * Vec3::X))
+                .to_array()
+                .map(f64::from),
+        );
+        for (faces, flat, near) in [
+            (Vec3::Z, true, true),
+            (-Vec3::Z, false, false),
+            (Vec3::new(0.9, 0.0, -0.436), true, false),
+            (Vec3::new(-0.8, 0.0, -0.6), false, true),
+        ] {
+            let normal = rotation.inverse() * faces;
+            for (eye, expected) in [(None, flat), (Some(2.4), near)] {
+                let camera = Camera {
+                    rotation,
+                    eye,
+                    ..Camera::default()
+                };
+                let found = in_front(&camera, ball, &mark, Some(&normal));
+                assert_eq!(found, expected, "{faces:?} from {eye:?}");
+                assert!(in_front(&camera, ball, &mark, None));
+            }
+        }
+    }
 }

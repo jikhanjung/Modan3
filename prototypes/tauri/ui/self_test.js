@@ -1,13 +1,13 @@
 // --self-test (see src/main.rs): goes through the screens and looks whether the content is
 // really there. The release workflow runs it on the packaged programs.
 
-import { $, $$, choose, current, enter, invoke, library, state } from "./state.js";
+import { $, $$, ask, choose, current, enter, invoke, library, state, tell } from "./state.js";
 import { wires } from "./draw.js";
 import { inside as plate } from "./landmarks.js";
 import { photograph } from "./pictures.js";
 import { inside as plot } from "./space.js";
 import { setMode } from "./library.js";
-import { ready, renderer } from "./surface.js";
+import { Camera, ball, behind, multiply, normal, paintMesh, ready, renderer, transpose, turn } from "./surface.js";
 
 /** The program that is tested must bring the example itself; `imported` says whether a
  *  Modan2 library was given too. */
@@ -69,6 +69,30 @@ export async function run(show, imported) {
   const bright = (r, g, b) => r > 150 && g > 150 && b > 140;
   const something = (r, g, b, a) => a > 0;
   const canvas = $("#plate");
+  /** The surface and the landmarks in front of it, in each view of a model. */
+  const inViews = (s, how = "") =>
+    plate.frames().forEach((f, i) => {
+      const middle = [f.x + f.camera.width / 2, f.y + f.camera.height / 2];
+      const n = count(canvas, bright, middle, 40);
+      check(n > 300, `surface in view ${i + 1}${how}: ${n} pixels`);
+      const inFront = s.landmarks.filter((_, k) => !plate.isHidden(i, k));
+      const there = inFront.filter((p) => count(canvas, red, plate.inFrame(f, s, p), 5) > 15);
+      check(inFront.length > 7 && there.length === inFront.length, `landmarks in view ${i + 1}${how}: ${there.length} of ${inFront.length}`);
+    });
+  /** Where the drawing in a view begins and ends: left, top, right and bottom. */
+  const outline = ({ x, y, camera }) => {
+    const k = devicePixelRatio;
+    // Not as far as the line between two views.
+    const [left, top, w, h] = [x + 1, y + 1, camera.width - 2, camera.height - 2].map((v) => Math.round(v * k));
+    const { data: rgba } = canvas.getContext("2d").getImageData(left, top, w, h);
+    const box = [w, h, 0, 0];
+    for (let i = 0; i < w * h; i++) {
+      if (rgba[4 * i + 3] < 128) continue;
+      const [u, v] = [i % w, Math.floor(i / w)];
+      [box[0], box[1], box[2], box[3]] = [Math.min(box[0], u), Math.min(box[1], v), Math.max(box[2], u + 1), Math.max(box[3], v + 1)];
+    }
+    return box.map((v) => v / k + 1);
+  };
   /** Those of the tiles in the sheet that are in sight; the others are empty on purpose. */
   const inSight = () => {
     const { top, bottom } = $("#sheet").getBoundingClientRect();
@@ -156,15 +180,10 @@ export async function run(show, imported) {
     await until(() => ready(s), "the mesh");
     $("#views").children[1].click();
     await until(() => plate.frames().length === 4, "four views");
-    plate.frames().forEach((f, i) => {
-      const middle = [f.x + f.camera.width / 2, f.y + f.camera.height / 2];
-      const n = count(canvas, bright, middle, 40);
-      check(n > 300, `surface in view ${i + 1}: ${n} pixels`);
-      const inFront = s.landmarks.filter((_, k) => !plate.isHidden(i, k));
-      const there = inFront.filter((p) => count(canvas, red, plate.inFrame(f, s, p), 5) > 15);
-      check(inFront.length > 7 && there.length === inFront.length, `landmarks in view ${i + 1}: ${there.length} of ${inFront.length}`);
-    });
+    inViews(s);
     await save("mesh", canvas);
+    cameras();
+    await perspective(s, photos.id);
     $("#views").children[0].click();
 
     await enter(photos.id);
@@ -183,6 +202,194 @@ export async function run(show, imported) {
     check(count($("#shape-box canvas"), red) > 100, "shape with its landmarks");
     await save("space", $("#plot"));
     await save("shape", $("#shape-box canvas"));
+  }
+
+  /** What a camera calculates, for many of them: in perspective a place at the depth z is
+   *  D / (D - z) times as far from the middle, if the eye is at D. */
+  function cameras() {
+    const turns = [turn(0, 0), turn(0.7, -0.4), turn(-2.5, 1.1), multiply(turn(1.3, 0.2), turn(0.4, 2.9))];
+    const places = [[0.3, -0.5, 0.2], [-0.6, 0.1, -0.7], [0.1, 0.8, 0.5], [0, 0, 1], [-0.9, -0.4, 0]];
+    const eyes = [Infinity, 2, 2.7, 4];
+    const pictures = [[120, [0, 0]], [31, [40, -75]], [2600, [-900, 310]]];
+    // Without a model it is as large as its landmarks.
+    const box = { landmarks: [[0, 0, 0], null, [10, 10, 5]] };
+    const found = ball(box).eye;
+    check(Math.abs(found - 20 / 7.5) < 1e-12, `the eye for landmarks without a model: ${found}`);
+    let [formula, back, ray, middle, plane] = [0, 0, 0, 0, 0];
+    let kept = true;
+    const apart = (a, b) => Math.hypot(...a.map((v, k) => v - b[k]));
+    for (const [rotation, eye, [scale, pan]] of turns.flatMap((r) => eyes.flatMap((e) => pictures.map((p) => [r, e, p])))) {
+      const camera = new Camera(rotation, scale, 500, 300, pan, eye);
+      const inverse = new Camera(transpose(rotation), 1, 0, 0);
+      /** From the directions of the view to a place on the specimen. */
+      const seen = ([x, y, z]) => inverse.project([x, y, z]).map((v, k) => (k === 1 ? -v : v));
+      const f = { x: 252, y: 0, camera };
+      const [, , depth] = camera.project(normal(box, box.landmarks[2]));
+      const moved = plate.inPlane(f, box, box.landmarks[2], [300, 40]);
+      plane = Math.max(plane, apart([...plate.inFrame(f, box, moved), camera.project(normal(box, moved))[2]], [300, 40, depth]));
+      for (const [x, y, z] of places) {
+        const p = seen([x, y, z]);
+        const k = eye === Infinity ? 1 : eye / (eye - z);
+        const at = camera.project(p);
+        formula = Math.max(formula, apart(at, [250 + pan[0] + k * x * scale, 150 + pan[1] - k * y * scale, z]));
+        back = Math.max(back, apart(camera.place(...at), p));
+        const { origin, direction } = camera.ray(...at);
+        const [from, along] = [p.map((v, i) => v - origin[i]), direction].map((v) => v.map((c) => c / Math.hypot(...v)));
+        ray = Math.max(ray, apart(from, along));
+        const flat = new Camera(rotation, scale, 500, 300, pan);
+        middle = Math.max(middle, apart(camera.project(seen([x, y, 0])), flat.project(seen([x, y, 0]))));
+        // A landmark can lie anywhere, also where the eye is and behind it.
+        for (const far of eye === Infinity ? [] : [0.97, 1, 1.5, 1e6]) {
+          const [u, v, w] = camera.project(seen([x, y, far * eye]));
+          const [right, up] = [u - 250 - pan[0], 150 + pan[1] - v];
+          // On their own side, and not farther away than at a twentieth of the distance.
+          kept &&= Number.isFinite(u + v + w) && Math.hypot(right - 20 * x * scale, up - 20 * y * scale) < 1e-3;
+        }
+      }
+    }
+    check(formula < 1e-9, `projection: ${formula} px from the formula`);
+    check(plane < 1e-9, `moved in the plane of a view: ${plane} from the place and the depth`);
+    check(back < 1e-12 && ray < 1e-12, `the way back: ${back}, rays ${ray}`);
+    check(middle < 1e-9, `the plane through the middle: ${middle} px between the two projections`);
+    check(kept, "places at the eye and behind it");
+  }
+
+  /** Asks at 100 places of a canvas, which `to` takes to the first view, for the surface that a
+   *  click there means. It must be drawn there, and nothing where there is none. */
+  async function clicks(s, f, on, [width, height], to) {
+    let [wrong, far] = [0, 0];
+    const hits = [];
+    const places = Array.from({ length: 100 }, (_, i) => [(width * ((i % 10) + 0.5)) / 10, (height * (Math.floor(i / 10) + 0.5)) / 10]);
+    const found = await Promise.all(places.map((at) => ask("pick", s.set, { specimen: s.index, ...f.camera.ray(...to(at)) })));
+    places.forEach((at, i) => {
+      const there = count(on, something, at, 1.5) / count(on, () => true, at, 1.5);
+      // At the edge both are right.
+      wrong += found[i] ? there === 0 : there === 1;
+      if (!found[i]) return;
+      const hit = f.camera.project(normal(s, found[i]));
+      hits.push(hit);
+      far = Math.max(far, ...to(at).map((v, k) => Math.abs(v - hit[k])));
+    });
+    check(hits.length > 10 && hits.length < 90 && !wrong && far < 1e-6, `${on.id}: ${hits.length} of 100 places on the surface, ${wrong} wrong, ${far} px off`);
+    return hits;
+  }
+
+  /** The inner walls of an open scan, seen from below. A near eye also sees walls whose visible
+   *  side is turned away from the z axis, and that side must be the one that is lit. */
+  function walls(s, vertices, normals) {
+    const k = devicePixelRatio;
+    const picture = Object.assign(document.createElement("canvas"), { width: 400 * k, height: 400 * k });
+    const g = picture.getContext("2d");
+    g.scale(k, k);
+    const camera = new Camera(turn(0, 2.6), 190, 400, 400, [0, 0], 2);
+    paintMesh(g, 0, 0, s, camera);
+    const straight = new Camera(camera.rotation, 1, 0, 0);
+    const turned = (p) => straight.project(p).map((v, k) => (k === 1 ? -v : v));
+    const places = [];
+    vertices.forEach((p, i) => {
+      if (i % 10) return;
+      const [at, n] = [turned(p), turned(normals[i])];
+      const towards = at.map((v, k) => (k === 2) - v / camera.eye);
+      const slope = n.reduce((sum, v, k) => sum + v * towards[k], 0);
+      const [x, y, z] = n.map((v) => v * Math.sign(slope));
+      // Turned to the light, which comes from the upper left.
+      if (Math.abs(slope) > 0.05 && z < -0.05 && y - x > 1) places.push(camera.project(p));
+    });
+    const hidden = behind(s, camera, places);
+    const shown = places.filter((_, i) => !hidden[i]);
+    const [light, all] = [bright, () => true].map((passes) => shown.reduce((sum, at) => sum + count(picture, passes, at, 1), 0));
+    check(shown.length > 50 && light > 0.6 * all, `walls that only a near eye sees: ${Math.round((100 * light) / all)}% light at ${shown.length} places`);
+  }
+
+  /** The four views of a model in perspective: what the graphics card has drawn must lie where
+   *  the page calculates it. */
+  async function perspective(s, photos) {
+    const [orthographic, perspective] = $("#projection").children;
+    // In a narrow window it makes room for the words.
+    const scale = () => getComputedStyle($("#scale")).visibility === "visible" && $("#scale small").textContent !== "";
+    const eye = () => plate.frames()[0].camera.eye;
+    check(eye() === Infinity && scale(), "orthographic at first, with a scale");
+    const foot = () => ["#hint", "#zoom", "#fit"].map((part) => $(part).textContent + $(part).getBoundingClientRect().left).join();
+    const before = foot();
+    perspective.click();
+    await painted();
+    check(eye() >= 2 && eye() <= 4 && !scale(), `perspective without a scale, the eye at ${eye().toFixed(3)}`);
+    check(foot() === before, "nothing else at the foot has changed");
+
+    // Here the two projections differ much in all views.
+    plate.solid.rotation = turn(0.5, -0.6);
+    $("#points .row").click();
+    // Fewer of them, so that nothing else is drawn beside the outline of the model.
+    const { landmarks } = s;
+    const only = (n) => {
+      s.landmarks = landmarks.slice(0, n);
+      tell("repaint");
+      return painted();
+    };
+    await only(0);
+    // See Scan::bytes in src/scan.rs.
+    const bytes = await ask("mesh", s.set, { specimen: s.index });
+    const [sent] = new Float64Array(bytes, 40, 1);
+    const numbers = new Float32Array(bytes, 48, 7 * new Uint32Array(bytes, 0, 1)[0]);
+    const vertices = Array.from({ length: numbers.length / 7 }, (_, i) => numbers.subarray(7 * i, 7 * i + 3));
+    const views = plate.frames();
+    check(views.every((f) => f.camera.eye === sent), `the eye is where the program says, at ${sent.toFixed(3)}`);
+    walls(s, vertices, vertices.map((_, i) => numbers.subarray(7 * i + 3, 7 * i + 6)));
+    views.forEach((f, i) => {
+      const { rotation, scale, width, height, pan } = f.camera;
+      const drawn = outline(f);
+      const [should, without] = [f.camera, new Camera(rotation, scale, width, height, pan)].map((camera) => {
+        const box = [Infinity, Infinity, -Infinity, -Infinity];
+        for (const [x, y] of vertices.map((p) => camera.project(p))) {
+          [box[0], box[1], box[2], box[3]] = [Math.min(box[0], x), Math.min(box[1], y), Math.max(box[2], x), Math.max(box[3], y)];
+        }
+        return box;
+      });
+      const off = (box) => Math.max(...box.map((v, k) => Math.abs(v - drawn[k])));
+      check(off(should) < 1.5 && off(without) > 4, `outline in view ${i + 1}: ${off(should).toFixed(2)} px from the calculated one, ${off(without).toFixed(2)} from the orthographic one`);
+    });
+
+    // A click means the surface that is drawn there.
+    const [f] = views;
+    const hits = await clicks(s, f, canvas, [f.camera.width, f.camera.height], (p) => p);
+    // The depth is that of the graphics card.
+    const deeper = (by) => behind(s, f.camera, hits.map(([x, y, z]) => [x, y, z - by])).filter(Boolean).length;
+    // Beside the outline nothing is hidden.
+    check(!deeper(0) && deeper(0.1) > 0.8 * hits.length, `none of them is hidden, and ${deeper(0.1)} would be a little deeper`);
+
+    // The first landmark lies at the edge, so that the loupe around it shows the outline.
+    await only(1);
+    const [x, y] = plate.inFrame(f, s, landmarks[0]);
+    const loupe = $("#loupe");
+    const size = [loupe.clientWidth, loupe.clientHeight];
+    await clicks(s, f, loupe, size, (p) => p.map((v, k) => [x, y][k] + (v - size[k] / 2) / 4));
+
+    await only(landmarks.length);
+    inViews(s, " in perspective");
+    await save("perspective", canvas);
+
+    // What lies below the pointer stays there.
+    const { left, top } = canvas.getBoundingClientRect();
+    canvas.dispatchEvent(new WheelEvent("wheel", { clientX: left + x, clientY: top + y, deltaY: -400, cancelable: true }));
+    const [zoomed] = plate.frames();
+    const [x1, y1] = plate.inFrame(zoomed, s, landmarks[0]);
+    check(zoomed.camera.scale > 1.5 * f.camera.scale && Math.hypot(x1 - x, y1 - y) < 1.5, `zoomed at a landmark, which moves by ${Math.hypot(x1 - x, y1 - y).toFixed(2)} px`);
+    $("#fit").click();
+    check(zoomed.camera.eye === f.camera.eye && eye() === f.camera.eye, "zoom and going back do not move the eye");
+
+    choose(s.set.specimens[1]);
+    await until(() => ready(current()), "the next mesh");
+    check(eye() < Infinity && !scale(), "perspective for the next specimen");
+    await enter(photos);
+    await painted();
+    check(scale() && !$("#projection").offsetWidth, "photographs have their scale");
+    await enter(s.set.id);
+    choose(s);
+    await until(() => ready(s), "the mesh again");
+    check(eye() < Infinity && !scale() && perspective.getAttribute("aria-pressed") === "true", "perspective after another set");
+    orthographic.click();
+    await painted();
+    check(eye() === Infinity && scale(), "orthographic again");
   }
 
   /** The library of somebody: whatever it holds, the screens must show it. */

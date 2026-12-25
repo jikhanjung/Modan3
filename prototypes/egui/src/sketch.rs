@@ -10,9 +10,10 @@ use eframe::egui::layers::ShapeIdx;
 use eframe::egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke};
 use glam::{Mat3, Quat, Vec3};
 use modan3_core::warp::Grid;
-use modan3_study::{Entry, Set, Study, around, points};
+use modan3_study::{Entry, Set, Study, around, eye_distance, points};
 
 use crate::draw::{self, Map};
+use crate::pictures::Ball;
 use crate::state::State;
 use crate::theme::LANDMARK_ON_MOUNT;
 
@@ -234,33 +235,35 @@ fn turned(set: &Set, entry: &Entry) -> Vec<Option<[f64; 2]>> {
         [f64::from(at.x), -f64::from(at.y)]
     };
     // Around the middle, or small shapes far from the origin would lose their digits.
-    let middle = middle(entry).0;
+    let middle = ball(entry).centre;
     (entry.landmarks.iter())
         .map(|m| m.at().map(|at| flat([0, 1, 2].map(|k| at[k] - middle[k]))))
         .collect()
 }
 
-/// The middle of the landmarks and how far the farthest is from it.
-pub fn middle(entry: &Entry) -> ([f64; 3], f64) {
+/// Around the landmarks. The radius is 0 if they lie at one place or if there are none.
+pub fn ball(entry: &Entry) -> Ball {
     let placed = || entry.landmarks.iter().filter_map(|m| m.at());
     let end =
         |k: usize, start: f64, pick: fn(f64, f64) -> f64| placed().map(|p| p[k]).fold(start, pick);
-    let middle = [0, 1, 2].map(|k| {
+    let ends = [0, 1, 2].map(|k| {
         let (low, high) = (
             end(k, f64::INFINITY, f64::min),
             end(k, f64::NEG_INFINITY, f64::max),
         );
-        if low <= high {
-            0.5 * low + 0.5 * high
-        } else {
-            0.0
-        }
+        if low <= high { [low, high] } else { [0.0; 2] }
     });
+    let centre = ends.map(|[low, high]| 0.5 * low + 0.5 * high);
     let far = placed().map(|p| {
-        let squares = [0, 1, 2].map(|k| (p[k] - middle[k]).powi(2));
+        let squares = [0, 1, 2].map(|k| (p[k] - centre[k]).powi(2));
         squares.iter().sum::<f64>().sqrt()
     });
-    (middle, far.fold(0.0, f64::max))
+    let radius = far.fold(0.0, f64::max);
+    Ball {
+        centre,
+        radius,
+        eye: eye_distance(ends.map(|[low, high]| high - low), radius),
+    }
 }
 
 /// How to turn a specimen in space so that it lies like the mean when it is drawn. Some of its
