@@ -288,6 +288,22 @@ fn anchored(p: &Painter, at: Pos2, align: Align, galley: &Galley, size: f32) -> 
     pos2(pixel(x), pixel(at.y + 0.34 * size) - baseline)
 }
 
+/// How much higher a field has to stand that centres its text in `rect`, so that its letters are
+/// where [`text`] would paint them.
+pub fn field_shift(ui: &Ui, rect: Rect, font: &FontId) -> f32 {
+    let line = ui.fonts_mut(|f| f.row_height(font)) + ui.spacing().extra_text_line_spacing;
+    let mut job = LayoutJob::simple_singleline("가".to_owned(), font.clone(), Color32::WHITE);
+    for section in &mut job.sections {
+        section.format.line_height = Some(line);
+    }
+    let p = ui.painter();
+    let galley = p.layout_job(job);
+    let own = anchored(p, rect.center(), Align::Min, &galley, font.size).y;
+    // The field begins its line at a whole pixel.
+    let scale = p.pixels_per_point();
+    (own * scale).round() / scale - (rect.center().y - 0.5 * galley.size().y)
+}
+
 pub fn width(p: &Painter, text: &str, font: FontId) -> f32 {
     p.layout_no_wrap(text.to_owned(), font, Color32::WHITE)
         .size()
@@ -311,6 +327,8 @@ pub enum Kind {
     /// The one thing to do next on a screen.
     Primary,
     Plain,
+    /// Only its words, where there are many of them.
+    Bare,
 }
 
 pub fn button(ui: &Ui, rect: Rect, label: &str, kind: Kind) -> Response {
@@ -319,8 +337,9 @@ pub fn button(ui: &Ui, rect: Rect, label: &str, kind: Kind) -> Response {
     let (fill, ink) = match kind {
         Kind::Primary if r.hovered() => (t.hand.gamma_multiply(0.88), t.on_hand),
         Kind::Primary => (t.hand, t.on_hand),
-        Kind::Plain if r.hovered() => (t.hover, t.text),
+        Kind::Plain | Kind::Bare if r.hovered() => (t.hover, t.text),
         Kind::Plain => (t.raised, t.text),
+        Kind::Bare => (Color32::TRANSPARENT, t.text),
     };
     let p = ui.painter();
     p.rect_filled(rect, 6.0, fill);
@@ -363,6 +382,25 @@ pub fn icon_button(ui: &Ui, center: Pos2, icon: Icon, tip: &str, enabled: bool) 
     focus_ring(ui, &r, rect, 6.0);
     describe(&r, Role::Button, tip, None);
     r.on_hover_text(tip)
+}
+
+const UNDO: &str = if cfg!(target_os = "macos") {
+    "되돌리기 (Cmd+Z)"
+} else {
+    "되돌리기 (Ctrl+Z)"
+};
+const REDO: &str = if cfg!(target_os = "macos") {
+    "다시 하기 (Cmd+Shift+Z)"
+} else {
+    "다시 하기 (Ctrl+Shift+Z)"
+};
+
+/// Undo and redo side by side, the second centred on `end`, with whether there is something to
+/// do. Says which was pressed: `true` does the last thing again.
+pub fn undo_buttons(ui: &Ui, end: Pos2, [undo, redo]: [bool; 2]) -> Option<bool> {
+    let back = icon_button(ui, end - vec2(CONTROL, 0.0), Icon::Undo, UNDO, undo);
+    let again = icon_button(ui, end, Icon::Redo, REDO, redo);
+    (back.clicked() || again.clicked()).then(|| again.clicked())
 }
 
 /// One of a few, side by side. As wide as the labels need, or `width` in equal parts.
@@ -624,7 +662,7 @@ pub fn stepper(ui: &Ui, rect: Rect, name: &str, value: &mut usize, range: (usize
 }
 
 /// The sunken box of a text field.
-fn field_box(ui: &Ui, rect: Rect, focused: bool, hovered: bool) {
+pub fn field_box(ui: &Ui, rect: Rect, focused: bool, hovered: bool) {
     let t = theme::of(ui.ctx());
     let stroke = match (focused, hovered) {
         (true, _) => Stroke::new(2.0, t.hand),
@@ -809,6 +847,9 @@ pub enum Icon {
     Redo,
     Previous,
     Next,
+    Up,
+    /// To the next place in a list.
+    Lower,
     Down,
     Theme,
     Search,
@@ -851,6 +892,11 @@ pub fn draw_icon(p: &Painter, c: Pos2, icon: Icon, ink: Color32) {
         }
         Icon::Previous => line(&[(2.5, -5.0), (-2.5, 0.0), (2.5, 5.0)]),
         Icon::Next => line(&[(-2.5, -5.0), (2.5, 0.0), (-2.5, 5.0)]),
+        Icon::Up | Icon::Lower => {
+            let m = if icon == Icon::Up { 1.0 } else { -1.0 };
+            line(&[(0.0, 5.0 * m), (0.0, -5.0 * m)]);
+            line(&[(-4.5, -0.5 * m), (0.0, -5.0 * m), (4.5, -0.5 * m)]);
+        }
         Icon::Down => line(&[(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)]),
         Icon::Theme => {
             p.circle_stroke(c, 6.5, stroke);

@@ -1,24 +1,30 @@
-// The library: the tree of data sets, the contact sheet, the table and the chosen specimen.
+// The library: the tree of data sets, the contact sheet and the chosen specimen. The table is in
+// table.js.
 
-import { $, ask, choice, choose, code, current, derive, enter, groupOf, invoke, latest, library, look, make, meaning, placed, ring, short, state, tell, untraced, written } from "./state.js";
+import { $, $$, ask, choice, choose, code, current, derive, ended, enter, finish, groupOf, invoke, latest, library, look, make, meaning, onPress, placed, report, ring, settle, short, sortBy, state, takeBack, textOf, untraced, write, written } from "./state.js";
 import { context, curvesOf, casedCurve, casedWires, dots, fitted, gap, grid, markIcon, onto } from "./draw.js";
-import { FONT, clipped, fits, nameIn, putName, widthOf } from "./names.js";
+import { FONT, clipped, fits, holds, nameIn, putName, widthOf } from "./names.js";
 import { lay, portrait as portraitOf } from "./pictures.js";
 import { Camera, normal, paintMesh, ready, turn, usable } from "./surface.js";
+import * as table from "./table.js";
 import { repaint, sketch, unwatch, watch } from "./tiles.js";
+import * as variables from "./variables.js";
+import { Writer } from "./writer.js";
 
 const PAGE = $("#library");
 const SHEET = $("#sheet");
 const TABLE = $("#table");
-/** `by` is the variable that sorts the specimens, or null. */
-const view = { mode: "sheet", by: null, search: "", composing: false, shown: [], tile: 0, columns: null };
-/** Tile and row of each specimen, made once: a field that is being typed in must stay. */
-const parts = new WeakMap();
+const view = { mode: "sheet", search: "", composing: false, tile: 0 };
+/** Each made once, since a picture is drawn in it. */
+const tiles = new WeakMap();
+/** The variable that sorts the specimens, or null. */
+const by = () => state.set.by.library;
 let open = () => {};
 
 export function start(openLandmarks) {
   open = openLandmarks;
   choice($("#mode"), [["sheet", "도판"], ["table", "표"]], "sheet", (mode) => {
+    leave();
     view.mode = mode;
     summary();
     arrange();
@@ -32,6 +38,14 @@ export function start(openLandmarks) {
   $("#search").addEventListener("compositionend", search);
   SHEET.addEventListener("keydown", walk);
   startImport();
+  table.start({
+    rearrange: (must) => (must || view.search) && arrange(),
+    openVariables: variables.open,
+    openLandmarks,
+  });
+  // What is in hand stays in sight.
+  variables.start((v) => table.holding() || table.showColumn(v));
+  startFacts();
   // The words above it may take one line more or less.
   new ResizeObserver(() => PAGE.hidden || bent()).observe($("#bent .fill"));
 }
@@ -151,21 +165,18 @@ export const shortage = (s) =>
 /** For numbers with thousands, by their digits. To make one takes long. */
 const formats = [];
 /** Centroid size in the unit of the set. */
-function sizeText({ size, set }) {
+export function sizeText({ size, set }) {
   const n = set.decimals;
   if (size === null) return "";
   if (n > 8) return written(size, n);
   formats[n] ??= new Intl.NumberFormat("ko", { minimumFractionDigits: n, maximumFractionDigits: n });
   return formats[n].format(size);
 }
-const value = (s, v) => (s.values[v] === null ? "" : s.set.variables[v].values[s.values[v]]);
-const isTaxon = (s, v) => s.set.variables[v].taxon;
-
 /** The mark and the name of the group that a specimen has by a variable. */
 export function groupMark(s, by, room, title = false) {
   const group = groupOf(s, by);
   if (!group) return [];
-  const taxon = isTaxon(s, by);
+  const { taxon } = by;
   const font = title ? [FONT.group, FONT.taxonGroup] : [FONT.text, FONT.taxon];
   return [markIcon(group.sign), nameIn(taxon ? "i" : "span", group.name, font[Number(taxon)], room)];
 }
@@ -178,10 +189,9 @@ export function titleOf(s, by, room) {
 
 // Sheet and table ---------------------------------------------------------------
 
-/** The tile or the row of a specimen, made when it is shown for the first time. */
-function partOf(s, kind) {
-  if (!parts.has(s)) parts.set(s, { wrote: {} });
-  return (parts.get(s)[kind] ??= kind === "tile" ? tileOf(s) : rowOf(s));
+function made(s) {
+  if (!tiles.has(s)) tiles.set(s, { tile: tileOf(s), wrote: "" });
+  return tiles.get(s);
 }
 
 function tileOf(s) {
@@ -195,218 +205,99 @@ function tileOf(s) {
   watch(SHEET, tile.firstChild, s);
   return tile;
 }
-function rowOf(s) {
-  const row = make("tr", { className: "item" });
-  row.append(
-    make("td", { className: "picture" }, make("canvas")),
-    make("td", { className: "edit name" }, field(s, "name", "이름")),
-    ...s.set.variables.map((v) => make("td", { className: v.numeric ? "value number" : "value" })),
-    make("td", { className: "number" }),
-    make("td", { className: "edit" }, field(s, "note", "메모")),
-  );
-  $("[aria-label=메모]", row).placeholder = "메모 쓰기";
-  row.addEventListener("click", () => current() === s || choose(s));
-  row.addEventListener("focusin", () => current() === s || choose(s));
-  watch(TABLE, row.cells[0].firstChild, s);
-  return row;
-}
-
-/** Gives up the tiles and rows of a set. Of those in a hidden list nobody would hear that they
- *  are out of sight. */
+/** Gives up the tiles of a set. Of those in a hidden list nobody would hear that they are out of
+ *  sight. */
 function giveUp(set) {
   for (const s of set.specimens) {
-    const { tile, row } = parts.get(s) ?? {};
-    if (tile) unwatch(SHEET, tile.firstChild);
-    if (row) unwatch(TABLE, row.cells[0].firstChild);
-    tile?.remove();
-    row?.remove();
-    parts.delete(s);
+    const { tile } = tiles.get(s) ?? {};
+    if (!tile) continue;
+    unwatch(SHEET, tile.firstChild);
+    tile.remove();
+    tiles.delete(s);
   }
+  table.giveUp(set);
 }
 
-function field(s, key, text) {
-  const input = make("input", { value: s[key], spellcheck: false, autocomplete: "off" });
-  input.setAttribute("aria-label", text);
-  input.addEventListener("input", () => {
-    s[key] = input.value;
-    tell("specimen", s);
-  });
-  input.addEventListener("keydown", (e) => {
-    // Enter also ends a Korean syllable; only the next one leaves the field.
-    if (e.key === "Enter" && !e.isComposing) input.blur();
-  });
-  // Shown instead of a text that is too long, unless it is being changed.
-  return make("div", { className: "field-in-table" }, input, make("span"));
-}
-
-/** Brings the caption or the cells of a specimen up to date, but not its fields. */
+/** Brings the caption or the cells of a specimen up to date. */
 function update(s) {
-  const made = parts.get(s);
-  const sheet = view.mode === "sheet";
-  const part = made?.[sheet ? "tile" : "row"];
+  if (view.mode === "table") return table.update(s);
+  const part = tiles.get(s);
   if (!part) return;
-  const key = [s.name, s.note, s.size, placed(s), sheet ? [view.tile, view.by] : view.columns?.key].join("|");
-  if (made.wrote[view.mode] === key) return;
-  made.wrote[view.mode] = key;
-  if (sheet) caption(s, part);
-  else cells(s, part);
+  const key = [s.size, placed(s), view.tile, other(s.set)?.taxon, textOf(s, "name"), textOf(s, other(s.set))].join("\n");
+  if (part.wrote === key) return;
+  part.wrote = key;
+  caption(s, part.tile);
 }
 
-/** Name, the first variable that the headings do not say, and centroid size. */
+/** The first variable that the headings do not say. */
+const other = (set) => set.variables.find((v) => v !== set.by.library) ?? null;
+/** Name, a variable and centroid size. */
 function caption(s, tile) {
   const missing = shortage(s);
   const width = missing ? widthOf(missing.textContent, FONT.text) + 18 : 0;
   // Beside a long name there is no room for it.
-  const beside = missing && widthOf(s.name, FONT.bold) + width <= view.tile;
+  const name = textOf(s, "name");
+  const beside = missing && widthOf(name, FONT.bold) + width <= view.tile;
   const size = missing && !beside ? missing : make("span", { className: "quiet" }, sizeText(s));
-  const other = s.set.variables.findIndex((_, v) => v !== view.by);
   const room = view.tile - 8 - (missing && !beside ? width : widthOf(size.textContent, FONT.text));
-  const taxon = other >= 0 && isTaxon(s, other);
-  const text = other < 0 ? "" : value(s, other);
+  const taxon = other(s.set)?.taxon;
+  const text = textOf(s, other(s.set));
   tile.lastChild.replaceChildren(
-    make("span", { className: "line" }, nameIn("b", s.name, FONT.bold, view.tile - (beside ? width : 0), 2), beside ? missing : null),
+    make("span", { className: "line" }, nameIn("b", name, FONT.bold, view.tile - (beside ? width : 0), 2), beside ? missing : null),
     make("span", { className: "line quiet" }, text ? nameIn(taxon ? "i" : "span", text, taxon ? FONT.taxon : FONT.text, Math.max(0, room)) : null, size),
   );
 }
 
-function cells(s, row) {
-  const { shown, widths } = view.columns;
-  const all = [...row.cells];
-  for (const [cell, text] of [[all[1], s.name], [all[all.length - 1], s.note]]) {
-    const [input, instead] = cell.firstChild.children;
-    const font = cell === all[1] ? FONT.bold : FONT.text;
-    const room = widths[cell === all[1] ? 1 : widths.length - 1] - 16 - (cell === all[1] ? 0 : 8);
-    putName(instead, text, font, room);
-    cell.firstChild.classList.toggle("long", Boolean(instead.title));
-    input.title = instead.title;
-  }
-  s.set.variables.forEach((variable, v) => {
-    const cell = all[2 + v];
-    const at = shown.indexOf(v);
-    cell.hidden = at < 0;
-    if (at < 0) return;
-    const group = v === s.set.grouping ? groupOf(s, v) : null;
-    const [tag, font] = variable.taxon ? ["i", FONT.taxon] : ["span", FONT.text];
-    cell.replaceChildren(group ? markIcon(group.sign) : "", nameIn(tag, value(s, v), font, widths[2 + at] - 16 - (group ? 18 : 0)));
-  });
-  const size = all[all.length - 2];
-  size.hidden = s.set.free;
-  size.replaceChildren(shortage(s) ?? sizeText(s));
-}
-
-/** The variables that there is room for, and the width of every column. */
-function columns() {
-  const { set } = state;
-  const room = TABLE.clientWidth - 28;
-  if (room <= 0) return;
-  const pad = 16;
-  const longest = (texts, font) => Math.max(0, ...texts.map((t) => widthOf(t, font)));
-  const needed = (v) => {
-    const { name, values, taxon } = set.variables[v];
-    const mark = v === set.grouping ? 18 : 0;
-    return Math.min(220, Math.max(widthOf(name, FONT.small), longest(values, taxon ? FONT.taxon : FONT.text) + mark) + pad);
-  };
-  const sizes = `중심 크기${set.unit === "단위 없음" ? "" : ` (${set.unit})`}`;
-  const size = set.free ? 0 : Math.max(widthOf(sizes, FONT.small), longest(set.specimens.map((s) => shortage(s)?.textContent ?? sizeText(s)), FONT.text)) + pad;
-  // Enough to say that one can write there.
-  let note = 82;
-  // The names come first: without them the other columns say nothing.
-  const name = Math.min(room - 37 - size - note, 400, Math.max(0.18 * room, longest(set.specimens.map((s) => s.name), FONT.bold) + pad + 8));
-  let left = room - 37 - name - size - note;
-  if (set.specimens.some((s) => s.note)) {
-    const more = Math.min(left, 70);
-    note += more;
-    left -= more;
-  }
-  const shown = [];
-  for (let v = 0; v < set.variables.length; v++) {
-    if (v === view.by) continue;
-    if (needed(v) > left) break;
-    left -= needed(v);
-    shown.push(v);
-  }
-  // Narrow columns are easier to tell apart with some room between them.
-  const columns = shown.map((v) => {
-    const more = Math.min(left, Math.max(0, 0.14 * room - needed(v)));
-    left -= more;
-    return needed(v) + more;
-  });
-  const widths = [37, name, ...columns, ...(size ? [size] : []), note + left].map(Math.floor);
-  view.columns = { shown, widths, key: [shown, widths].join("|") };
-  const heads = ["", "이름", ...shown.map((v) => set.variables[v].name), ...(size ? [sizes] : []), "메모"];
-  $("colgroup", TABLE).replaceChildren(...widths.map((w) => Object.assign(make("col"), { width: w })));
-  $("thead tr", TABLE).replaceChildren(
-    ...heads.map((text, i) => {
-      const numeric = set.variables[shown[i - 2]]?.numeric || (size && i === heads.length - 2);
-      const head = make("th", { className: numeric ? "number" : "" });
-      putName(head, text, FONT.small, widths[i] - pad);
-      return head;
-    }),
-  );
-  for (const head of TABLE.querySelectorAll("tbody th")) head.colSpan = widths.length;
-}
-
-/** Korean as its letters in the order of typing: 탭 is the beginning of 태백. The first
- *  range is that of the final consonants, the second that of the vowels. */
-const FINALS = "ᄀ,ᄁ,ᄀᄉ,ᄂ,ᄂᄌ,ᄂᄒ,ᄃ,ᄅ,ᄅᄀ,ᄅᄆ,ᄅᄇ,ᄅᄉ,ᄅᄐ,ᄅᄑ,ᄅᄒ,ᄆ,ᄇ,ᄇᄉ,ᄉ,ᄊ,ᄋ,ᄌ,ᄎ,ᄏ,ᄐ,ᄑ,ᄒ".split(",");
-const VOWELS = { ᅪ: "ᅩᅡ", ᅫ: "ᅩᅢ", ᅬ: "ᅩᅵ", ᅯ: "ᅮᅥ", ᅰ: "ᅮᅦ", ᅱ: "ᅮᅵ", ᅴ: "ᅳᅵ" };
-const letters = (text) =>
-  text
-    .normalize("NFKD")
-    .replace(/[\u{11a8}-\u{11c2}]/gu, (c) => FINALS[c.charCodeAt(0) - 0x11a8])
-    .replace(/[\u{1161}-\u{1175}]/gu, (c) => VOWELS[c] ?? c);
-
 function found(s) {
-  if (!view.search) return true;
-  const texts = [s.name, s.note, ...s.values.map((_, v) => value(s, v))].map((text) => text.toLowerCase());
-  if (texts.some((text) => text.includes(view.search))) return true;
-  // The last syllable is not finished yet.
-  return view.composing && texts.some((text) => letters(text).includes(letters(view.search)));
+  if (!view.search || table.inHand(s)) return true;
+  const texts = ["name", "note", ...s.set.variables].map((field) => textOf(s, field));
+  return texts.some((text) => holds(text, view.search, view.composing) >= 0);
 }
 
-/** The groups under their headings. */
+/** The groups that there is something to show of. */
 function groups() {
   const { set } = state;
-  const grouping = set.groupings.find((g) => g.variable === view.by);
-  const all = grouping?.groups ?? [{ name: "", sign: null, members: set.specimens.map((_, i) => i) }];
+  const all = by()?.groups ?? [{ name: "", sign: null, members: set.specimens.map((_, i) => i) }];
   return all
     .map(({ name, sign, members }) => ({ name, sign, members: members.map((i) => set.specimens[i]).filter(found) }))
     .filter((g) => g.members.length);
 }
 
-/** Puts tiles or rows under their headings. */
-function arrange() {
+/** Puts tiles or rows under their headings. See `put` in table.js for `stay`. */
+function arrange(stay = false) {
   const { set } = state;
   const sheet = view.mode === "sheet";
   const shown = groups();
-  // Pictures come in this order.
-  view.shown = shown.flatMap((g) => g.members);
-  const none = !view.shown.length;
+  const none = !shown.length;
   SHEET.hidden = !sheet || none;
-  TABLE.hidden = sheet || none;
+  TABLE.hidden = $("#table-foot").hidden = sheet || none;
   $("#none").hidden = !none;
   $("#none").textContent = set.specimens.length ? "찾는 말에 맞는 표본이 없습니다." : "표본이 없습니다.";
-  const taxon = view.by !== null && set.variables[view.by].taxon;
-  const heading = ({ name, sign, members }) =>
-    make("h2", {},
-      markIcon(sign),
-      nameIn(taxon && members[0].values[view.by] !== null ? "i" : "span", name, taxon ? FONT.taxonGroup : FONT.group, (sheet ? SHEET : TABLE).clientWidth - 120),
-      make("span", { className: "group-count" }, members.length.toLocaleString("ko")),
-    );
-  if (sheet) {
-    tileWidth();
-    SHEET.replaceChildren(
-      ...shown.map((g) => make("section", {}, g.name ? heading(g) : null, make("div", { className: "tiles" }, ...g.members.map((s) => partOf(s, "tile"))))),
-    );
-  } else {
-    for (const body of [...$("table", TABLE).tBodies]) body.remove();
-    $("table", TABLE).append(
-      ...shown.map((g) => make("tbody", {}, g.name ? make("tr", {}, make("th", {}, heading(g))) : null, ...g.members.map((s) => partOf(s, "row")))),
-    );
-    columns();
+  const room = (sheet ? SHEET : TABLE).clientWidth - 120;
+  for (const group of shown) group.heading = group.name ? heading(group, room) : null;
+  if (!sheet) {
+    table.put(shown, stay);
+    return;
   }
-  view.shown.forEach(update);
+  tileWidth();
+  const sections = shown.map((g, i) => {
+    // Most tiles stay where they are.
+    const section = SHEET.children[i] ?? make("section", {}, make("div", { className: "tiles" }));
+    settle(section, [g.heading, section.lastChild].filter(Boolean));
+    settle(section.lastChild, g.members.map((s) => made(s).tile));
+    return section;
+  });
+  settle(SHEET, sections);
+  for (const { members } of shown) members.forEach(update);
   select();
+}
+function heading({ name, sign, members }, room) {
+  const taxon = by().taxon && textOf(members[0], by());
+  return make("h2", {},
+    markIcon(sign),
+    nameIn(taxon ? "i" : "span", name, by().taxon ? FONT.taxonGroup : FONT.group, room),
+    make("span", { className: "group-count" }, members.length.toLocaleString("ko")),
+  );
 }
 
 /** Whole pixels, so that the captions of a line stand at one height. */
@@ -442,46 +333,155 @@ function walk(e) {
 
 // The chosen specimen -------------------------------------------------------------
 
+/** The field over one of the facts. */
+let writer = null;
+/** One whose change was taken back, with its specimen: there is always room for it. */
+let kept = null;
+/** The first variable that there is no room for. */
+let left = null;
+function startFacts() {
+  writer = new Writer($("#facts"), { key: factKey, began: () => {}, wrote: () => {}, left: () => putFact(), offer: (text) => putFact(text) });
+  // The first press of a double click has opened a fact, and what lies below it may have moved.
+  const again = (e) => e.detail > 1 && writer.s;
+  onPress($("#facts dl"), (e) => {
+    if (again(e)) return;
+    if (e.target.closest(".rest button")) return showInTable(left);
+    const fact = e.target.closest(".value");
+    if (!fact) return false;
+    openFact(fact.field);
+  });
+  const button = $("#facts .primary");
+  // The press would take the focus from the fact, and the click would not know of it any more.
+  button.addEventListener("mousedown", (e) => again(e) && e.preventDefault());
+  button.addEventListener("click", (e) => again(e) || open());
+}
+
 function facts() {
   const s = current();
+  const { set } = s;
   const room = $("#facts").clientWidth - 32;
   // As wide as the names of the facts, but most of it is for what they are.
-  const names = [...s.set.variables.map((v) => v.name), "중심 크기"];
+  const names = [...set.variables.map((v) => v.name), "중심 크기"];
   const terms = Math.ceil(Math.min(0.42 * room, Math.max(72, ...names.map((name) => widthOf(name, FONT.text)))));
-  const all = [];
-  /** `must` keeps one that others make room for. */
-  const fact = (term, content, must = false) => all.push({ term, content, must, lines: content.querySelectorAll?.(".name-line").length || 1 });
-  const text = (t, taxon) => nameIn(taxon ? "i" : "span", t, taxon ? FONT.taxon : FONT.text, room - terms - 8, 2);
-  s.set.variables.forEach((variable, v) => {
-    if (v !== s.set.grouping && s.values[v] !== null) fact(variable.name, text(value(s, v), variable.taxon));
-  });
-  if (s.size !== null) fact("중심 크기", [sizeText(s), s.set.unit].filter((t) => t !== "단위 없음").join(" "), true);
-  if (short(s)) fact("랜드마크", shortage(s), true);
+  const fact = (term, content, must = true) => ({ term, content, must, lines: content.querySelectorAll?.(".name-line").length || 1 });
+  /** One that can be changed where it stands. */
+  const cell = (term, field) => {
+    const text = textOf(s, field);
+    const sign = text && field === table.marked(set) ? markIcon(groupOf(s, field)?.sign ?? null) : null;
+    const [tag, font] = field.taxon ? ["i", FONT.taxon] : ["span", FONT.text];
+    const words = field === "note" && !text ? make("span", { className: "quiet" }, "메모 쓰기") : nameIn(tag, text, font, room - terms - 16 - (sign ? 18 : 0), 2);
+    const value = make("button", { className: "value", field }, sign, words);
+    value.setAttribute("aria-label", `${term} ${text}`);
+    return fact(term, value);
+  };
+  const own = set.variables.map((v) => cell(v.name, v));
+  const others = [];
+  if (s.size !== null) others.push(fact("중심 크기", [sizeText(s), set.unit].filter((t) => t !== "단위 없음").join(" ")));
+  if (short(s)) others.push(fact("랜드마크", shortage(s)));
   if (untraced(s)) {
-    const open = s.traces.filter((_, c) => !s.set.curves[c].closed);
-    fact("곡선", make("span", { className: "short" }, ring(), `${open.filter((trace) => trace.length).length}/${open.length}`), true);
+    const open = s.traces.filter((_, c) => !set.curves[c].closed);
+    others.push(fact("곡선", make("span", { className: "short" }, ring(), `${open.filter((trace) => trace.length).length}/${open.length}`)));
   }
   for (const [term, absent] of [["남은 것", false], ["없는 점", true]]) {
     const missing = s.landmarks.flatMap((p, i) => (p || s.absent[i] !== absent ? [] : [i]));
     if (!missing.length) continue;
     const words = [meaning, code].map((name) => missing.map((i) => name(s, i)));
     const whole = words.find((names) => names.every(Boolean) && fits(names.join(", "), FONT.text, room - terms - 8, 1));
-    fact(term, whole?.join(", ") ?? `${missing.length.toLocaleString("ko")}개`);
+    others.push(fact(term, whole?.join(", ") ?? `${missing.length.toLocaleString("ko")}개`, false));
   }
-  if (s.problem) fact("파일", make("span", { className: "alert" }, s.problem), true);
-  if (s.note) fact("메모", text(s.note));
+  if (s.problem) others.push(Object.assign(fact("파일", make("span", { className: "alert" }, s.problem)), { lines: 2 }));
+  others.push(cell("메모", "note"));
 
-  // The last ones make room for the button, and for the grid if there is one.
-  const height = PAGE.clientHeight - $("#portrait").clientHeight - (bendable(s) ? 285 : 130);
-  let lines = all.reduce((sum, f) => sum + f.lines, 0) + (s.problem ? 1 : 0);
-  for (let i = all.length - 1; i >= 0 && 24 * lines > height; i--) {
-    if (!all[i].must) lines -= all.splice(i, 1)[0].lines;
+  const title = nameIn("span", textOf(s, "name"), FONT.title, room, 2);
+  // Beside the button and the title of the grid. The grid itself gets what is left.
+  const height = PAGE.clientHeight - $("#portrait").clientHeight - 98 - 32 * (title.children.length || 1) - (bendable(s) ? (s.analysed ? 45 : 97) : 0);
+  const tall = () => [...own, ...others].reduce((sum, f) => sum + 8 + 20 * f.lines, own.length < set.variables.length ? 28 : 0);
+  // The last variables matter least, but not the one that says to which group the specimen
+  // belongs, nor one that somebody writes in.
+  const stay = [table.marked(set), kept?.s === s && kept.field, writer.s === s && writer.field];
+  for (let i = own.length - 1; i >= 0 && tall() > height; i--) {
+    const { field } = own[i].content;
+    if (stay.includes(field)) continue;
+    own.splice(i, 1);
+    left = field;
   }
-  const list = make("dl", {}, ...all.flatMap(({ term, content }) => [nameIn("dt", term, FONT.text, terms), make("dd", {}, content)]));
-  list.style.gridTemplateColumns = `${terms}px 1fr`;
-  const edit = make("button", { className: "button primary" }, "랜드마크 편집");
-  edit.addEventListener("click", open);
-  $("#facts").replaceChildren(make("h1", {}, ...titleOf(s, s.set.grouping, room)), list, edit);
+  for (let i = others.length - 1; i >= 0 && tall() > height; i--) if (!others[i].must) others.splice(i, 1);
+  const rest = set.variables.length - own.length;
+  const row = ({ term, content }) => [nameIn("dt", term, FONT.text, terms), make("dd", {}, content)];
+  const list = $("#facts dl");
+  // The one with the focus is made anew.
+  const focused = list.contains(document.activeElement) ? document.activeElement.field : null;
+  list.style.gridTemplateColumns = `${terms}px minmax(0, 1fr)`;
+  $("#facts h1").replaceChildren(title);
+  list.replaceChildren(...own.flatMap(row), ...(rest ? [make("dd", { className: "rest" }, make("button", { className: "link" }, `변수 ${rest.toLocaleString("ko")}개는 표에 있습니다`))] : []), ...others.flatMap(row));
+  if (focused) factOf(focused)?.focus();
+  // It was removed.
+  if (writer.s && !factOf(writer.field)) putFact();
+  lie();
+}
+/** Goes to the table and takes the value of the chosen specimen in hand there. */
+function showInTable(field) {
+  if (view.mode !== "table") setMode("table");
+  table.hold({ s: current(), field });
+}
+const factOf = (field) => $$("#facts .value").find((value) => value.field === field);
+
+/** Puts the field over the fact that is being changed. */
+function lie(field = writer.field) {
+  const fact = field && factOf(field);
+  if (!fact) return;
+  const [panel, box] = [$("#facts"), fact].map((element) => element.getBoundingClientRect());
+  writer.lie(box.left - panel.left, box.top - panel.top, box.width);
+}
+function openFact(field) {
+  putFact();
+  lie(field);
+  writer.open(current(), field, { note: "메모" }[field] ?? field.name);
+  writer.edit();
+}
+/** Ends the change of a fact. What has been written goes in, or another `text`. */
+async function putFact(text = writer.text) {
+  const { s, field } = writer;
+  if (!s) return;
+  // Before the field closes: the button for undo must not cease to work while it is pressed.
+  const change = writer.differs(text) && finish(write(s.set, [s], [field], text));
+  writer.close();
+  if (!change) return void (writer.touched && finish());
+  if (s === current() && !PAGE.hidden) facts();
+  const { why } = await change;
+  if (why) report(why);
+}
+function factKey(e) {
+  const { field } = writer;
+  const mod = e.ctrlKey || e.metaKey || e.altKey;
+  const by = { ArrowUp: -1, ArrowDown: 1 }[e.key];
+  /** To the fact before or after it, or to none. */
+  const go = (by) => {
+    const all = $$("#facts .value").map((value) => value.field);
+    const next = all[all.indexOf(field) + by];
+    putFact();
+    if (next) openFact(next);
+    else factOf(field)?.focus();
+  };
+  if (by && !mod && !e.shiftKey) {
+    if (!writer.step(by)) go(by);
+  } else if (e.key === "Tab") {
+    go(e.shiftKey ? -1 : 1);
+  } else if (e.key === "Enter" && !e.isComposing) {
+    // Enter also ends a Korean syllable.
+    if (mod) {
+      putFact();
+      factOf(field)?.focus();
+    } else {
+      go(e.shiftKey ? -1 : 1);
+    }
+  } else if (e.key === "Escape") {
+    writer.close();
+    factOf(field)?.focus();
+  } else {
+    return;
+  }
+  e.preventDefault();
 }
 
 function portrait() {
@@ -514,6 +514,9 @@ function portrait() {
 /** Whether there is a grid to compare a specimen with the mean. */
 const bendable = (s) => Boolean(s.set.analysis && !s.set.solid);
 
+/** A grid that is lower than this says nothing. */
+const LOWEST = 80;
+
 const bend = latest(async (s) => {
   const box = $("#bent .fill");
   if (box.hidden) return;
@@ -522,7 +525,7 @@ const bend = latest(async (s) => {
   if (s !== current()) return;
   $("#bent small").textContent = `평균과의 거리 ${written(bent.distance, 3)}`;
   const g = context($("#bent canvas"));
-  if (!bent.grid || g.h < 40) return;
+  if (!bent.grid || g.h < LOWEST) return;
   const [low, high] = [Math.min, Math.max].map((end) => [0, 1].map((k) => end(...bent.grid.nodes.map((p) => p[k]))));
   const k = Math.min((g.w - 16) / (high[0] - low[0]), (g.h - 16) / (high[1] - low[1]));
   const to = (p) => [g.w, g.h].map((size, i) => size / 2 + (p[i] - (low[i] + high[i]) / 2) * k);
@@ -546,6 +549,8 @@ function bent() {
   $("#bent p").textContent = text;
   $("#bent p").style.paddingBottom = $("#bent p").textContent ? "12px" : "";
   if (!s.analysed) return;
+  const fill = $("#bent .fill");
+  fill.style.visibility = fill.clientHeight < LOWEST ? "hidden" : "";
   if (bentSet !== s.set) {
     bentSet = s.set;
     // That of another set would be taken for this one.
@@ -570,20 +575,31 @@ function summary() {
     parts.push(`${what} 아래 숫자는 중심 크기(${set.unit})`);
   }
   $("#set-count").textContent = parts.join(". ");
+  $("#edit-variables").hidden = view.mode === "sheet" || !specimens.length;
 }
 
+let controlsFor = "";
 /** The controls above the sheet, for the variables of the set. */
 function controls() {
   const { set } = state;
-  const taken = $("#grouping");
-  const change = (by) => {
-    view.by = by;
-    arrange();
-  };
-  chooser(taken, [...set.groupings.map((g) => [g.variable, set.variables[g.variable].name]), [null, "없음"]], view.by, change);
-  $("#library .controls").classList.toggle("alone", !set.groupings.length);
-  // One specimen needs not be found.
-  $("#library .controls").hidden = set.specimens.length < 2;
+  // One that has been chosen stays, even if it does not sort any more.
+  const sorting = set.variables.filter((v) => v.sorts || v === by());
+  const key = [set.id, sorting.indexOf(by()), ...sorting.map((v) => v.name)].join("\n");
+  // While it is pressed a button must stay.
+  if (key !== controlsFor) {
+    controlsFor = key;
+    const change = (v) => {
+      sortBy(set, "library", v);
+      controls();
+      arrange();
+      if (current()) facts();
+    };
+    chooser($("#grouping"), [...sorting.map((v) => [v, v.name]), [null, "없음"]], by(), change);
+    $("#library .controls").classList.toggle("alone", !sorting.length);
+    // One specimen needs not be found.
+    $("#library .controls").hidden = set.specimens.length < 2;
+  }
+  // Its room is what the others leave, and there is none while all are hidden.
   hint();
 }
 /** What is searched, as far as there is room for it. */
@@ -616,12 +632,14 @@ export function refresh() {
   if (shownSet !== set) {
     if (shownSet) giveUp(shownSet);
     shownSet = set;
-    view.by = set.grouping;
+    sortBy(set, "library", set.grouping);
+    variables.hide();
     $("#search").value = view.search = "";
     SHEET.scrollTop = TABLE.scrollTop = 0;
     tree();
-    controls();
   }
+  controls();
+  variables.refresh();
   title();
   summary();
   arrange();
@@ -635,24 +653,89 @@ let selected = null;
 function select() {
   const s = current();
   for (const [part, on] of [[selected, false], [s, true]]) {
-    const { tile, row } = (part && parts.get(part)) ?? {};
-    tile?.setAttribute("aria-selected", String(on));
-    row?.setAttribute("aria-selected", String(on));
+    if (!part) continue;
+    tiles.get(part)?.tile.setAttribute("aria-selected", String(on));
+    table.select(part, on);
   }
   selected = s;
 }
+let waiting = 0;
+/** All about the chosen specimen, once for each frame: with an arrow key one goes past many. */
 function chosen() {
+  if (writer.s && writer.s !== current()) putFact();
   select();
-  const s = current();
-  $("#portrait").hidden = $("#facts").hidden = !s;
-  if (s) {
-    facts();
-    portrait();
-  }
-  bent();
+  waiting ||= requestAnimationFrame(() => {
+    waiting = 0;
+    // Another screen may have been opened meanwhile. What is hidden has no size.
+    if (PAGE.hidden) return;
+    const s = current();
+    $("#portrait").hidden = $("#facts").hidden = !s;
+    if (s) {
+      facts();
+      portrait();
+    }
+    bent();
+  });
 }
 
-export function changed(what, s) {
+/** Ends what is being written, before something else is shown. */
+export function leave() {
+  table.leave();
+  putFact();
+  variables.hide();
+}
+
+/** Whether something is being written that is no change yet. */
+export const unfinished = () => table.unfinished() || writer.unfinished || variables.unfinished();
+
+/** After a change of the table, which was made as `told` says. */
+function follow(told) {
+  controls();
+  variables.refresh();
+  if (view.mode === "table" && table.stays(told)) table.wait();
+  else arrange(told.stay);
+  if (current()) facts();
+}
+
+/** Takes the last change of the tables back, or does one again, and shows where that was. */
+export async function back(again) {
+  // With a key the name of a new variable has not gone in yet, as it has with the button.
+  if (!again && variables.giveUp()) return;
+  // What was being written was the last thing done. If that was no change it has been given up,
+  // and there is nothing else to take back.
+  const last = ended;
+  finish(null);
+  if (!again && last && !(await last).table) return;
+  let told;
+  try {
+    told = await takeBack(again);
+  } catch (e) {
+    report(e);
+  }
+  // Somebody may be writing by now, or be somewhere else.
+  const elsewhere = () => PAGE.hidden || writer.s || table.writing();
+  if (!told || elsewhere()) return;
+  const { set, s, field } = told;
+  if (set !== state.set) await enter(set.id);
+  if (set !== state.set || elsewhere()) return;
+  if (!s) {
+    if (field && view.mode === "table") table.showColumn(field);
+    return;
+  }
+  if (view.mode === "sheet") {
+    // It is among the facts, and the name above them.
+    kept = { s, field };
+    choose(s);
+    facts();
+    tiles.get(s)?.tile.scrollIntoView({ block: "nearest" });
+    return;
+  }
+  // The keys are for the cell now, and it may lie behind the list.
+  variables.hide();
+  table.hold({ s, field });
+}
+
+export function changed(what, s, more) {
   if (what === "library") {
     tree();
     importing();
@@ -661,6 +744,8 @@ export function changed(what, s) {
   if (what === "chosen") {
     if (shownSet === state.set) chosen();
     else refresh();
+  } else if (what === "table") {
+    if (s === state.set) follow(more);
   } else if (what === "specimen") {
     update(s);
     repaint(s);
@@ -683,10 +768,13 @@ export function changed(what, s) {
 export function resized() {
   title();
   hint();
-  // Not the rows: in one of them somebody may be typing.
-  if (view.mode === "sheet") tileWidth();
-  else columns();
-  view.shown.forEach(update);
+  variables.place();
+  if (view.mode === "sheet") {
+    tileWidth();
+    for (const s of state.set.specimens) update(s);
+  } else {
+    table.resized();
+  }
   repaint();
   if (current()) {
     facts();

@@ -9,9 +9,10 @@ use eframe::egui::{
 };
 use modan3_core::plot;
 use modan3_core::warp::Grid;
-use modan3_study::{At, Group, Region, Set, Study, around};
+use modan3_study::{At, Done, Field, Group, Region, Set, Study, around};
 
 use crate::draw::{self, Map};
+use crate::library::{Gone, Way, amount, groupings};
 use crate::pictures::{Loaded, Shown};
 use crate::sketch::SQUARES;
 use crate::theme::{
@@ -24,8 +25,12 @@ pub struct Look {
     axes: [usize; 2],
     /// The variable whose values have colours.
     by: Option<usize>,
-    /// Groups that are not shown, for each variable.
-    hidden: HashMap<usize, Vec<usize>>,
+    /// Groups that are not shown, for each variable: by sign and name, since a group without
+    /// specimens is no longer in the list.
+    hidden: HashMap<usize, Vec<Hidden>>,
+    /// For each variable that was taken away: the one that gave the colours before and after
+    /// that, and its hidden groups.
+    gone: Gone<([Option<usize>; 2], Vec<Hidden>)>,
     border: usize,
     /// `None` is the place of the chosen specimen.
     pub place: Option<[f64; 2]>,
@@ -48,6 +53,9 @@ pub struct Look {
     paper: Option<((Spot, usize), Bent)>,
     photograph: Option<((Spot, usize, usize), Bent)>,
 }
+
+/// See [`Group`].
+type Hidden = (Option<usize>, String);
 
 /// Squared paper that follows a shape, if that can be calculated.
 type Bent = Rc<Option<Grid>>;
@@ -80,6 +88,7 @@ impl Look {
             axes: [0, 1],
             by: set.grouping(),
             hidden: HashMap::new(),
+            gone: Gone::default(),
             border: 0,
             place: None,
             of: 0,
@@ -94,6 +103,29 @@ impl Look {
             at: None,
             paper: None,
             photograph: None,
+        }
+    }
+
+    /// The variables of the set have other places now.
+    pub fn moved(&mut self, done: &Done, set: &Set, way: Way) {
+        let now = |v: usize| done.places.get(v).copied().flatten();
+        let before = self.by;
+        self.by = before.and_then(now).or_else(|| set.grouping());
+        let mut lost = Vec::new();
+        for (v, all) in std::mem::take(&mut self.hidden) {
+            match now(v) {
+                Some(v) => drop(self.hidden.insert(v, all)),
+                None => lost = all,
+            }
+        }
+        let state = ([before, self.by], lost);
+        if let Some(([was, then], hidden)) = self.gone.follow(done, set, way, state) {
+            if before == then {
+                self.by = was;
+            }
+            if let Some(Field::Value(v)) = done.field {
+                self.hidden.insert(v, hidden);
+            }
         }
     }
 
@@ -130,7 +162,7 @@ impl App {
             .study
             .as_ref()
             .map_or(set.entries.len(), |s| s.analysed.len());
-        let count = format!("표본 {count}개");
+        let count = format!("표본 {}개", amount(count));
         let font = regular(BODY);
         let room = bar.width() - PAD - 10.0 - widgets::width(p, &count, font.clone());
         let at = pos2(bar.left() + PAD, y);
@@ -272,6 +304,7 @@ impl App {
         let why = ["덜 찍은", "곡선을 찍지 않은", "형상을 비교할 수 없는"];
         for (what, count) in why.into_iter().zip(self.state.left_out()) {
             if count > 0 {
+                let count = amount(count);
                 let words = format!("{what} 표본 {count}개는 분석에서 빠졌습니다.");
                 y += note(ui, pos2(left, y), width, &words, t.quiet) + 8.0;
             }
@@ -295,7 +328,7 @@ impl App {
         let mut y = at.y;
         let r = text(ui.painter(), at, Align::Min, "색", strong(HEAD), t.text);
         let set = self.state.set();
-        let choices = set.groupings();
+        let choices = groupings(set, Some(by));
         let labels: Vec<&str> = (choices.iter())
             .map(|v| set.variables[*v].name.as_str())
             .collect();
@@ -322,20 +355,21 @@ impl App {
             let r = ui.interact(back, ui.scope_id().with(("group", now, g)), Sense::click());
             self.seen.insert(format!("group {g}"), back);
             let hidden = self.space.hidden.entry(choices[now]).or_default();
+            let own = hidden.iter().position(|h| is(h, group));
             if r.clicked() {
-                match hidden.iter().position(|h| *h == g) {
+                match own {
                     Some(i) => drop(hidden.remove(i)),
-                    None => hidden.push(g),
+                    None => hidden.push((group.sign, group.name.clone())),
                 }
             }
-            let on = !hidden.contains(&g);
+            let on = own.is_none() != r.clicked();
             let p = ui.painter();
             if r.hovered() {
                 p.rect_filled(back, 6.0, t.hover);
             }
             widgets::tick_box(p, pos2(left + 8.0, y), on, r.hovered(), t);
             draw::marker(p, group.sign, pos2(left + 32.0, y), 5.0, t, t.side);
-            let count = group.members.len().to_string();
+            let count = amount(group.members.len());
             let count = text(p, pos2(right, y), Align::Max, count, regular(BODY), t.quiet);
             let at = pos2(left + 46.0, y);
             let (font, ink) = (self.font_of(group), if on { t.text } else { t.quiet });
@@ -412,9 +446,8 @@ impl App {
         }
 
         let hidden = self.space.by.and_then(|v| self.space.hidden.get(&v));
-        let shown: Vec<&Group> = (groups.iter().enumerate())
-            .filter(|(g, _)| hidden.is_none_or(|h| !h.contains(g)))
-            .map(|(_, group)| group)
+        let shown: Vec<&Group> = (groups.iter())
+            .filter(|group| hidden.is_none_or(|all| !all.iter().any(|h| is(h, group))))
             .collect();
         let members = shown.iter().flat_map(|g| &g.members);
         let spots: Vec<(usize, Pos2)> = members.map(|k| (*k, map.to(scores[*k]))).collect();
@@ -831,7 +864,7 @@ impl App {
         let own = spot.2.and_then(|k| Some(self.study()?.analysed[k]));
         let title = pos2(left, y);
         let y = match own {
-            Some(i) => self.title_of(ui, i, self.space.by, title, room, true).0,
+            Some(i) => self.title_of(ui, i, self.space.by, title, room),
             None => {
                 let words = "이 자리의 형상";
                 text(p, title, Align::Min, words, strong(TITLE), t.text);
@@ -1169,6 +1202,10 @@ impl Labels {
             && !self.written.iter().any(|w| w.intersects(label))
             && !(self.lines.iter()).any(|[a, b]| draw::crosses(label, *a, *b))
     }
+}
+
+fn is(hidden: &Hidden, group: &Group) -> bool {
+    hidden.0 == group.sign && hidden.1 == group.name
 }
 
 /// Around 90% of a group, if its members differ in two directions.

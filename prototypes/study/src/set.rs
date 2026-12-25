@@ -61,10 +61,12 @@ pub struct Curve {
     pub count: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Variable {
     pub name: String,
-    /// The most frequent first.
+    /// At first the most frequent come first. While the table is edited each keeps its place,
+    /// which gives its mark and colour, and an empty text is a place that is free: see
+    /// [`Variable::used`].
     pub values: Vec<String>,
     /// Names of genera and species are written in italics.
     pub taxon: bool,
@@ -135,6 +137,14 @@ impl Unit {
             Self::Millimetres => "mm",
             Self::Nothing => "단위 없음",
         }
+    }
+}
+
+impl Variable {
+    /// The values that specimens have, with their places.
+    pub fn used(&self) -> impl Iterator<Item = (usize, &str)> {
+        let all = self.values.iter().map(String::as_str).enumerate();
+        all.filter(|(_, v)| !v.is_empty())
     }
 }
 
@@ -235,7 +245,7 @@ impl Set {
     pub fn groupings(&self) -> Vec<usize> {
         let sorts = |v: &usize| {
             let filled = self.entries.iter().filter(|e| e.values[*v].is_some());
-            let values = self.variables[*v].values.len();
+            let values = self.variables[*v].used().count();
             values >= 2 && 2 * values <= filled.count()
         };
         (0..self.variables.len()).filter(sorts).collect()
@@ -248,7 +258,7 @@ impl Set {
         taxon.or(all.first()).copied()
     }
 
-    /// Every value of a variable, then the specimens that have none. Without a variable all
+    /// Every value of a variable that specimens have, then those that have none. Without a variable all
     /// specimens are one group without a name.
     pub fn by_value(&self, variable: Option<usize>) -> Vec<Group> {
         let Some(v) = variable else {
@@ -272,6 +282,7 @@ impl Set {
                 None => rest.push(i),
             }
         }
+        groups.retain(|g| !g.members.is_empty());
         if !rest.is_empty() {
             groups.push(Group {
                 name: "값 없음".to_owned(),
@@ -287,7 +298,7 @@ impl Set {
         let mut groups = self.by_value(variable);
         let others = groups.iter().filter(|g| g.sign.is_none()).count();
         if variable.is_some() && others > 1 {
-            let rest = groups.split_off(GROUPS);
+            let rest = groups.split_off(groups.len() - others);
             let mut members: Vec<usize> = rest.into_iter().flat_map(|g| g.members).collect();
             members.sort_unstable();
             groups.push(Group {
@@ -429,6 +440,17 @@ pub(crate) fn variable(name: &str, column: &[Option<&str>]) -> (Variable, Vec<Op
     let mut values: Vec<(&str, usize)> = count.into_iter().collect();
     values.sort_unstable_by_key(|(value, n)| (Reverse(*n), *value));
     let place: HashMap<&str, usize> = (values.iter().enumerate()).map(|(i, v)| (v.0, i)).collect();
+    let variable = Variable {
+        name: name.to_owned(),
+        values: values.iter().map(|v| v.0.to_owned()).collect(),
+        taxon: is_taxon(name),
+    };
+    let own = column.iter().map(|v| v.and_then(|v| place.get(v).copied()));
+    (variable, own.collect())
+}
+
+/// Whether the values of a variable are names of genera or species, going by its own name.
+pub(crate) fn is_taxon(variable: &str) -> bool {
     let taxa = [
         "genus",
         "species",
@@ -441,13 +463,7 @@ pub(crate) fn variable(name: &str, column: &[Option<&str>]) -> (Variable, Vec<Op
         "학명",
         "분류군",
     ];
-    let variable = Variable {
-        name: name.to_owned(),
-        values: values.iter().map(|v| v.0.to_owned()).collect(),
-        taxon: taxa.contains(&name.trim().to_lowercase().as_str()),
-    };
-    let own = column.iter().map(|v| v.and_then(|v| place.get(v).copied()));
-    (variable, own.collect())
+    taxa.contains(&variable.trim().to_lowercase().as_str())
 }
 
 #[cfg(test)]

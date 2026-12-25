@@ -700,6 +700,8 @@ export function refresh() {
 export function changed(what, s) {
   if (PAGE.hidden || what === "library") return;
   if (what === "chosen") return refresh();
+  // A name that was still being written when this screen was opened.
+  if (what === "table") return s === stripOf && strip();
   repaint(s);
   if (!current()) return;
   if (what !== "specimen") {

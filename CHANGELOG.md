@@ -6,6 +6,20 @@ convention: breaking changes bump MINOR.
 
 ## [Unreleased]
 
+### Added
+
+- Variables (sex, locality and so on) can be edited in both prototypes. In the table every name, value and note
+  is a cell as in a spreadsheet: type into it, fill several at once, copy and paste blocks from and to a
+  spreadsheet. Values that a variable already has are suggested while typing.
+- "변수 고치기" above the table adds, renames, reorders and removes the variables of a set.
+- The values of the chosen specimen can also be edited beside its picture.
+- Changes of the table can be undone and redone, separately from those of landmarks. As before, nothing is saved.
+
+### Changed
+
+- The table also shows the variable that groups the specimens, and pages through variables that do not fit.
+- Marks and colours of groups stay the same while values are edited.
+
 ## [0.0.1-alpha.4] - 2026-12-25
 
 The fourth test build for choosing the GUI toolkit, still not an application to work with. 3D views now

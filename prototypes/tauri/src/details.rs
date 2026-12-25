@@ -1,7 +1,9 @@
 //! A data set as the page gets it when it is chosen.
 
-use modan3_study::{Entry, GROUPS, Mark, Region, Set};
+use modan3_study::{Entry, Mark, Region, Set};
 use serde::Serialize;
+
+use crate::Table;
 
 /// Components that are listed.
 const LISTED: usize = 6;
@@ -19,11 +21,9 @@ pub struct Details {
     strokes: Vec<Vec<usize>>,
     edges: usize,
     curves: Vec<Curve>,
-    variables: Vec<Variable>,
-    /// The variables that sort the specimens into groups.
-    groupings: Vec<Grouping>,
-    /// The variable to begin with.
-    grouping: Option<usize>,
+    /// Changes of it are told in the same form.
+    #[serde(flatten)]
+    pub(crate) table: Table,
     unit: &'static str,
     decimals: usize,
     pub(crate) specimens: Vec<Specimen>,
@@ -40,31 +40,7 @@ struct Curve {
 }
 
 #[derive(Serialize)]
-struct Variable {
-    name: String,
-    values: Vec<String>,
-    taxon: bool,
-}
-
-#[derive(Serialize)]
-struct Grouping {
-    variable: usize,
-    groups: Vec<Group>,
-}
-
-/// Specimens that share a value.
-#[derive(Serialize)]
-struct Group {
-    name: String,
-    sign: Option<usize>,
-    members: Vec<usize>,
-}
-
-#[derive(Serialize)]
 pub(crate) struct Specimen {
-    name: String,
-    note: String,
-    values: Vec<Option<usize>>,
     size: Option<f64>,
     /// From the units of the landmarks to the unit of the sizes.
     scale: f64,
@@ -94,20 +70,7 @@ impl From<&Set> for Details {
     fn from(set: &Set) -> Self {
         let study = set.study.as_ref();
         let analysed = |i: usize| study.is_ok_and(|s| s.analysed.binary_search(&i).is_ok());
-        let groupings = set.groupings().into_iter().map(|v| Grouping {
-            variable: v,
-            groups: (set.by_value(Some(v)).into_iter())
-                .map(|g| Group {
-                    name: g.name,
-                    sign: g.sign.filter(|s| *s < GROUPS),
-                    members: g.members,
-                })
-                .collect(),
-        });
         let specimen = |(i, e): (usize, &Entry)| Specimen {
-            name: e.name.clone(),
-            note: e.note.clone(),
-            values: e.values.clone(),
             size: e.size(),
             scale: e.scale,
             picture: e.picture.as_ref().map(|p| p.size),
@@ -135,15 +98,7 @@ impl From<&Set> for Details {
                     count: c.count,
                 })
                 .collect(),
-            variables: (set.variables.iter())
-                .map(|v| Variable {
-                    name: v.name.clone(),
-                    values: v.values.clone(),
-                    taxon: v.taxon,
-                })
-                .collect(),
-            groupings: groupings.collect(),
-            grouping: set.grouping(),
+            table: Table::of(set, &[]),
             unit: set.unit.label(),
             decimals: set.decimals,
             specimens: set.entries.iter().enumerate().map(specimen).collect(),

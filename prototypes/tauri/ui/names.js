@@ -19,6 +19,23 @@ export function widthOf(text, font) {
   return width;
 }
 
+/** Korean as its letters in the order of typing: 탭 is the beginning of 태백. The first
+ *  range is that of the final consonants, the second that of the vowels. */
+const FINALS = "ᄀ,ᄁ,ᄀᄉ,ᄂ,ᄂᄌ,ᄂᄒ,ᄃ,ᄅ,ᄅᄀ,ᄅᄆ,ᄅᄇ,ᄅᄉ,ᄅᄐ,ᄅᄑ,ᄅᄒ,ᄆ,ᄇ,ᄇᄉ,ᄉ,ᄊ,ᄋ,ᄌ,ᄎ,ᄏ,ᄐ,ᄑ,ᄒ".split(",");
+const VOWELS = { ᅪ: "ᅩᅡ", ᅫ: "ᅩᅢ", ᅬ: "ᅩᅵ", ᅯ: "ᅮᅥ", ᅰ: "ᅮᅦ", ᅱ: "ᅮᅵ", ᅴ: "ᅳᅵ" };
+const typed = (text) =>
+  text
+    .normalize("NFKD")
+    .replace(/[\u{11a8}-\u{11c2}]/gu, (c) => FINALS[c.charCodeAt(0) - 0x11a8])
+    .replace(/[\u{1161}-\u{1175}]/gu, (c) => VOWELS[c] ?? c);
+/** Where a text holds another one, or -1. While that is `composing` its last syllable is not
+ *  finished yet. */
+export function holds(text, part, composing) {
+  const [all, some] = [text, part].map((t) => t.toLowerCase());
+  const at = all.indexOf(some);
+  return at < 0 && composing ? typed(all).indexOf(typed(some)) : at;
+}
+
 const parts = window.Intl?.Segmenter && new Intl.Segmenter("ko");
 /** What a reader takes for one letter must not be cut in two. */
 const letters = (text) => (parts ? Array.from(parts.segment(text), (s) => s.segment) : [...text]);

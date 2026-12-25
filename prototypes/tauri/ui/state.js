@@ -5,8 +5,9 @@ export const { invoke } = window.__TAURI__.core;
 export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
-/** The tree of the sets and the state of an import; see Overview in src/lib.rs. */
-export const library = { sets: [], opening: null, report: null, failure: null };
+/** The tree of the sets, the state of an import, and whether a change of a table can be taken
+ *  back or done again; see Overview in src/lib.rs. */
+export const library = { sets: [], opening: null, report: null, failure: null, history: [false, false] };
 /** The chosen set, as `load` makes it. It remembers which of its specimens is chosen. */
 export const state = { set: null };
 /** Nothing if the set is empty. */
@@ -14,9 +15,10 @@ export const current = () => state.set?.specimens[state.set.chosen];
 
 const listeners = [];
 /** Calls back with what has changed: "library", the tree or an import; "chosen"; "specimen";
- *  "picture" when one has arrived; or "repaint" for everything that is painted. */
+ *  "picture" when one has arrived; "table" with the set and what `change` was told; or "repaint"
+ *  for everything that is painted; or "draft" when something is written that is no change yet. */
 export const listen = (callback) => listeners.push(callback);
-export const tell = (what, specimen) => listeners.forEach((callback) => callback(what, specimen));
+export const tell = (what, whose, more) => listeners.forEach((callback) => callback(what, whose, more));
 
 export function choose(specimen) {
   state.set = specimen.set;
@@ -91,12 +93,9 @@ async function load(id) {
   /** Then the user places as many landmarks as there are to be. */
   set.free = n === 0;
   set.counts = set.curves.map((c) => c.count);
-  for (const v of set.variables) v.numeric = v.values.length > 0 && v.values.every((text) => text.trim() && Number.isFinite(Number(text)));
   const lined = new Set(set.strokes.slice(0, set.edges).flat());
   /** The landmarks that no line leads to. */
   set.loose = set.landmarks.flatMap((_, i) => (lined.has(i) ? [] : [i]));
-  // The first that the library shows.
-  set.chosen = set.groupings.find((g) => g.variable === set.grouping)?.groups[0].members[0] ?? 0;
   set.specimens.forEach((s, index) => {
     const own = index * n * set.dimension;
     const places = Array.from({ length: n }, (_, i) => own + i * set.dimension);
@@ -111,12 +110,22 @@ async function load(id) {
       asked: -1,
       changed: false,
       derived: null,
+      written: new Map(),
     });
     // Enough to know a change: points are never changed in place.
     s.analysedAs = [...s.landmarks, ...open(s)];
     /** What it lacks for the analysis: landmarks, curves or, if all is there, a shape. */
     s.lacks = s.analysed ? null : short(s) ? "landmarks" : untraced(s) ? "curves" : "shape";
   });
+  /** The variables that sort the specimens on each screen, or null, and the one whose marks are
+   *  shown if none does. That stays the same however the values change. */
+  set.by = {};
+  /** What one was called that did so and is gone. */
+  set.removed = {};
+  take(set, set);
+  Object.assign(set.by, { library: set.grouping, space: set.grouping, marks: set.grouping });
+  // The first that the library shows.
+  set.chosen = set.grouping?.groups[0].members[0] ?? 0;
   return set;
 }
 
@@ -140,10 +149,10 @@ export const more = (s, i) => (meaning(s, i) === code(s, i) || meaning(s, i) ===
 /** Its number with its code, or in words if it has nothing else. */
 export const label = (s, i) => (code(s, i) || more(s, i) ? `${i + 1} ${code(s, i)}`.trim() : nameless(i));
 
-/** The group of a specimen by a variable, or nothing. */
+/** The group of a specimen by a variable, or nothing if it has no value. */
 export function groupOf(s, by) {
-  const value = by === null ? null : s.values[by];
-  return value === null ? null : s.set.groupings.find((g) => g.variable === by).groups[value];
+  const text = textOf(s, by);
+  return (text && by.groups?.find((g) => g.name === text)) || null;
 }
 
 /** The "picture" or "model" of a specimen cannot be read. Then it is shown without. */
@@ -177,7 +186,139 @@ export function latest(run) {
   };
 }
 
-// Changes --------------------------------------------------------------------------------
+// Tables -----------------------------------------------------------------------------------
+
+// Rust has the tables and changes them, and the page shows what it is told. A column is "name",
+// "note" or one of the variables of the set.
+
+/** Takes over a table; see Table in src/table.rs. A variable stays the same object wherever it
+ *  stands now, so nobody who remembers one has to follow it. `back`: a change was taken back, or
+ *  done again. */
+function take(set, { variables, grouping, words }, places = [], back = false) {
+  const before = set.variables;
+  set.variables = variables;
+  places.forEach((place, i) => {
+    if (place !== null) variables[place] = Object.assign(before[i], variables[place]);
+  });
+  set.grouping = variables[grouping] ?? null;
+  words.forEach(([name, note], i) => Object.assign(set.specimens[i], { name, note }));
+  for (const [screen, v] of Object.entries(set.by)) {
+    // Somebody may take its removal back. A new one with its name is another one.
+    const again = back && variables.find((v, i) => v.name === set.removed[screen] && !places.includes(i));
+    if (again) sortBy(set, screen, again);
+    else if (v && !variables.includes(v)) {
+      sortBy(set, screen, set.grouping);
+      set.removed[screen] = v.name;
+    }
+  }
+  // There one always looks at groups if there are any.
+  for (const always of ["space", "marks"]) if (always in set.by) set.by[always] ??= set.grouping;
+}
+/** Chooses the variable, or null, that sorts the specimens of a set on a screen. */
+export function sortBy(set, screen, v) {
+  set.by[screen] = v;
+  set.removed[screen] = null;
+}
+
+/** A text as Rust keeps it: in one line, without room around it. */
+export const clean = (text) => text.split(/[\t\n\r]/).map((line) => line.trim()).filter(Boolean).join(" ");
+
+/** What stands in a cell, also while Rust does not know it yet. */
+export function textOf(s, field) {
+  if (field === null) return "";
+  const written = s.written.get(field);
+  if (written !== undefined) return written;
+  return typeof field === "string" ? s[field] : field.values[field.own[s.index]] ?? "";
+}
+
+/** The variables that sort the specimens somewhere: Rust must always tell their groups. */
+const kept = () =>
+  [...loaded.values()].flatMap((set) => Object.values(set.by).flatMap((v) => (v ? [[set.id, set.variables.indexOf(v)]] : [])));
+
+/** One that has been removed meanwhile gets a place where there is none, and Rust says so. */
+const place = (set, v) => (set.variables.includes(v) ? set.variables.indexOf(v) : set.variables.length);
+const places = (set, fields) => fields.map((field) => (typeof field === "string" ? field : place(set, field)));
+
+/** The answer to what was being written until the last click or key, an empty one if that was no
+ *  change. Nothing if nobody was writing. */
+export let ended = null;
+for (const what of ["pointerdown", "keydown"]) addEventListener(what, () => (ended = null), true);
+/** Call when the writing ends, with the change that came of it. */
+export const finish = (made = Promise.resolve({})) => (ended = made);
+
+/** Changes that Rust has not answered yet. */
+export let flying = 0;
+let last = Promise.resolve();
+/** Everything about the tables goes to Rust in the order in which it was done, and only when the
+ *  answer before is there: until then nobody knows where the variables are. */
+export function inTurn(run) {
+  const made = last.then(run);
+  last = made.catch(() => {});
+  return made;
+}
+
+/** Changes a table. `edit` gives an Edit of src/table.rs when its turn has come. Resolves to what
+ *  has become of it, or `why` nothing has. `told` goes along to those who listen; `done` is
+ *  called before them. */
+function change(set, edit, told = {}, done = () => {}) {
+  flying++;
+  return inTurn(async () => {
+    let made;
+    try {
+      made = { ...told, ...(await ask("change", set, { edit: edit(), kept: kept() })) };
+    } catch (error) {
+      if (error === GONE) return {};
+      made = { ...told, why: String(error) };
+    } finally {
+      flying--;
+    }
+    done();
+    if (made.history) library.history = made.history;
+    if (made.table) take(set, made.table, made.done.places);
+    tell("table", set, made);
+    return made;
+  });
+}
+
+/** Writes the same into cells. It is seen at once. */
+export function write(set, specimens, fields, text, told) {
+  const shown = text.trim();
+  const cells = specimens.flatMap((s) => fields.map((field) => [s, field]));
+  // Without a name there is no specimen.
+  for (const [s, field] of cells) if (shown || field !== "name") s.written.set(field, shown);
+  const entries = specimens.map((s) => s.index);
+  return change(set, () => ({ fill: { text, entries, fields: places(set, fields) } }), told, () => {
+    for (const [s, field] of cells) if (s.written.get(field) === shown) s.written.delete(field);
+  });
+}
+/** Writes what a spreadsheet has copied into the cells from the first one that is chosen on. */
+export const paste = (set, specimens, fields, chosen, text, told) =>
+  change(set, () => ({ paste: { text, entries: specimens.map((s) => s.index), fields: places(set, fields), chosen } }), told);
+export const addVariable = (set, name) => change(set, () => ({ add: name }));
+export const rename = (set, v, name) => change(set, () => ({ rename: { variable: place(set, v), name } }));
+/** To the place of the one that is `by` farther. */
+export const moveVariable = (set, v, by) => change(set, () => ({ move: { variable: place(set, v), to: place(set, v) + by } }));
+export const removeVariable = (set, v) => change(set, () => ({ remove: place(set, v) }));
+
+/** What the clipboard gets of cells. */
+export const copied = (set, specimens, fields) =>
+  inTurn(() => ask("copied", set, { entries: specimens.map((s) => s.index), fields: places(set, fields) }));
+
+/** Takes the last change of any table back, or does one again. Resolves to the set and the cell
+ *  that it was about, or to nothing. */
+export const takeBack = (again) =>
+  inTurn(async () => {
+    const { table, done, history } = await invoke("back", { again, kept: kept() });
+    library.history = history;
+    const set = loaded.get(done?.set);
+    if (!set) return null;
+    take(set, table, done.places, true);
+    tell("table", set, { back: true });
+    const field = typeof done.field === "number" ? set.variables[done.field] : done.field;
+    return { set, s: set.specimens[done.entry] ?? null, field };
+  });
+
+// Changes of landmarks -------------------------------------------------------------------
 
 /** Call after a change of the landmarks or curves of a specimen. */
 export function touch(s) {
@@ -255,6 +396,28 @@ export function make(tag, properties = {}, ...children) {
   const element = Object.assign(document.createElement(tag), properties);
   element.append(...children.filter((c) => c !== null && c !== undefined));
   return element;
+}
+
+/** Runs something as soon as an element is pressed, or a key does the same. What is being written
+ *  elsewhere goes in at that moment, and what follows from it may replace the element before the
+ *  button of the mouse is released. `run` says `false` if there was nothing to do. */
+export function onPress(element, run) {
+  element.addEventListener("mousedown", (e) => {
+    if (!e.button && run(e) !== false) e.preventDefault();
+  });
+  element.addEventListener("click", (e) => e.detail === 0 && run(e));
+}
+
+/** Puts elements into a list and moves no more of them than it must: one that is moved loses the
+ *  focus, and all that are moved are laid out anew. */
+export function settle(list, elements) {
+  const wanted = new Set(elements);
+  for (const element of [...list.children]) if (!wanted.has(element)) element.remove();
+  let at = list.firstElementChild;
+  for (const element of elements) {
+    if (element === at) at = at.nextElementSibling;
+    else list.insertBefore(element, at);
+  }
 }
 
 /** Fills a row of buttons of which one is chosen. Returns a function that chooses another. */

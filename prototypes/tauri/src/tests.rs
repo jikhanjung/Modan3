@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use serde_json::json;
+
 use super::*;
 
 /// The example, and with it the small library for tests.
@@ -325,4 +327,184 @@ fn a_file_that_cannot_be_read_gives_a_notice() {
     let notice = overview.notice.unwrap();
     assert!(notice.starts_with("missing.obj 파일을"), "{notice}");
     assert_eq!(overview.sets.len(), 3);
+}
+
+/// The set with the photographs has the variables 속 and 산지.
+fn edit(what: serde_json::Value) -> Edit {
+    serde_json::from_value(what).unwrap()
+}
+fn text(set: &Set, specimen: usize, variable: usize) -> &str {
+    set.text(specimen, modan3_study::Field::Value(variable))
+}
+
+#[test]
+fn a_table_is_changed_and_taken_back_in_order() {
+    let api = Api::open(None, None);
+    let before = photos(&api);
+    let id = before.id;
+    let old = [0, 1].map(|s| text(&before, s, 1).to_owned());
+    assert_eq!(api.overview().history, [false, false]);
+
+    let fill = json!({ "fill": { "text": " 울산 ", "entries": [0, 1], "fields": [1, "note"] } });
+    let made = api.change(id, edit(fill), &[]).unwrap();
+    assert_eq!((made.lost, made.history), (0, [true, false]));
+    let table = json!(made.table);
+    let done = json!(made.done);
+    assert_eq!(done["cells"], 4);
+    assert_eq!((&done["entry"], &done["field"]), (&json!(0), &json!(1)));
+    assert_eq!(done["places"], json!([0, 1]));
+    assert_eq!(table["words"][1], json!(["KE-002", "울산"]));
+    let place = &table["variables"][1];
+    let own = place["own"][0].as_u64().unwrap();
+    assert_eq!(place["values"][own as usize], "울산");
+    assert!(
+        place["counted"]
+            .as_array()
+            .unwrap()
+            .contains(&json!([own, 2]))
+    );
+
+    // Whoever was reading the set still has it as it was, and all others see the change.
+    assert_eq!(text(&before, 0, 1), old[0]);
+    let now = photos(&api);
+    assert_eq!((text(&now, 0, 1), &*now.entries[1].note), ("울산", "울산"));
+    let copied = |fields| api.copied(id, &[0, 1], fields).unwrap();
+    let note = serde_json::from_value(json!([1, "name"])).unwrap();
+    assert_eq!(copied(note), "울산\tKE-001\n울산\tKE-002");
+
+    // The same again is no change, and what is wrong says why.
+    let fill = json!({ "fill": { "text": "울산", "entries": [0], "fields": [1] } });
+    let made = api.change(id, edit(fill), &[]).unwrap();
+    assert!(made.table.is_none() && made.done.is_none() && made.history == [true, false]);
+    for wrong in [
+        json!({ "add": "산지" }),
+        json!({ "add": " " }),
+        json!({ "remove": 7 }),
+    ] {
+        assert!(api.change(id, edit(wrong), &[]).is_err());
+    }
+    let why = api.change(id + 99, edit(json!({ "remove": 0 })), &[]);
+    assert_eq!(why.err().unwrap(), GONE);
+
+    // The last change of all sets comes first.
+    let scans = api.state().own[2].id;
+    api.change(scans, edit(json!({ "remove": 0 })), &[])
+        .unwrap();
+    let made = json!(api.back(false, &[]).unwrap());
+    assert_eq!(made["done"]["set"], scans);
+    assert_eq!(made["history"], json!([true, true]));
+    let made = json!(api.back(false, &[]).unwrap());
+    assert_eq!(
+        (&made["done"]["set"], &made["history"]),
+        (&json!(id), &json!([false, true]))
+    );
+    assert_eq!([0, 1].map(|s| text(&photos(&api), s, 1).to_owned()), old);
+    let made = json!(api.back(false, &[]).unwrap());
+    assert_eq!(
+        (&made["done"], &made["history"]),
+        (&json!(null), &json!([false, true]))
+    );
+    api.back(true, &[]).unwrap();
+    assert_eq!(text(&photos(&api), 1, 1), "울산");
+}
+
+#[test]
+fn a_block_goes_into_the_cells_from_the_first_on() {
+    let api = Api::open(None, None);
+    let id = photos(&api).id;
+    let paste = |text: &str, chosen: [usize; 2]| {
+        let rows =
+            json!({ "text": text, "entries": [5, 3], "fields": [1, "note"], "chosen": chosen });
+        api.change(id, edit(json!({ "paste": rows })), &[]).unwrap()
+    };
+    let made = paste("a\tb\tc\r\nd\te\tf\r\ng\th\ti\r\n", [1, 1]);
+    assert_eq!(made.lost, 5);
+    let set = photos(&api);
+    let row = |s: usize| (text(&set, s, 1), &*set.entries[s].note);
+    assert_eq!((row(5), row(3)), (("a", "b"), ("d", "e")));
+    // One value goes into all that are chosen.
+    assert_eq!(paste("x", [2, 2]).lost, 0);
+    let set = photos(&api);
+    assert!(
+        [5, 3]
+            .iter()
+            .all(|s| text(&set, *s, 1) == "x" && set.entries[*s].note == "x")
+    );
+}
+
+/// The page has to show the groups of the variable that it sorts by, whatever becomes of it.
+#[test]
+fn the_groups_of_a_chosen_variable_are_always_told() {
+    let api = Api::open(None, None);
+    let id = photos(&api).id;
+    let all: Vec<usize> = (0..60).collect();
+    let fill = json!({ "fill": { "text": "하나", "entries": all, "fields": [1] } });
+    let made = json!(api.change(id, edit(fill), &[(id, 1), (id + 1, 0)]).unwrap());
+    let place = &made["table"]["variables"][1];
+    assert_eq!(
+        (&place["sorts"], &place["groups"][0]["name"]),
+        (&json!(false), &json!("하나"))
+    );
+    assert_eq!(place["groups"][0]["members"].as_array().unwrap().len(), 60);
+
+    // It is found at its new place, as long as it is there.
+    let step = json!({ "move": { "variable": 1, "to": 0 } });
+    let made = json!(api.change(id, edit(step), &[(id, 1)]).unwrap());
+    assert_eq!(made["done"]["places"], json!([1, 0]));
+    assert!(made["table"]["variables"][0]["groups"].is_array());
+    let made = json!(
+        api.change(id, edit(json!({ "remove": 0 })), &[(id, 0)])
+            .unwrap()
+    );
+    assert_eq!(made["done"]["places"], json!([null, 0]));
+    // The page may sort by it again when its removal is taken back.
+    let made = json!(api.back(false, &[]).unwrap());
+    let variables = &made["table"]["variables"];
+    assert_eq!(
+        (&variables[0]["name"], &variables[0]["sorts"]),
+        (&json!("산지"), &json!(false))
+    );
+    assert_eq!(variables[0]["groups"][0]["name"], "하나");
+    // The plot and the page that asks later know it all.
+    let request = json!({ "axes": [0, 1], "by": 0, "size": [400, 300] });
+    let plot = json!(
+        api.plot(id, serde_json::from_value(request).unwrap())
+            .unwrap()
+    );
+    let group = &plot["groups"][0];
+    assert_eq!(
+        (&group["name"], group["members"].as_array().unwrap().len()),
+        (&json!("하나"), 57)
+    );
+    let details = json!(api.details(id).unwrap());
+    assert_eq!(details["variables"][0]["name"], "산지");
+    assert_eq!(details["variables"][0]["counted"], json!([[0, 60]]));
+}
+
+#[test]
+fn the_changes_of_a_library_that_is_replaced_are_forgotten() {
+    let (api, folder) = with_library("changes");
+    let id = |api: &Api| api.overview().sets[0].id;
+    let example = photos(&api).id;
+    let write = |set| {
+        let fill = json!({ "fill": { "text": "새 이름", "entries": [0], "fields": ["name"] } });
+        api.change(set, edit(fill), &[]).unwrap()
+    };
+    write(example);
+    let old = id(&api);
+    write(old);
+    assert_eq!(api.state().imported[0].entries[0].name, "새 이름");
+    api.import(fixture());
+    wait(&api);
+    assert_ne!(id(&api), old);
+    assert_ne!(api.state().imported[0].entries[0].name, "새 이름");
+    // Only that of the example is left.
+    assert_eq!(api.overview().history, [true, false]);
+    let made = json!(api.back(false, &[]).unwrap());
+    assert_eq!(
+        (&made["done"]["set"], &made["history"]),
+        (&json!(example), &json!([false, true]))
+    );
+    assert_eq!(photos(&api).entries[0].name, "KE-001");
+    std::fs::remove_dir_all(folder).unwrap();
 }

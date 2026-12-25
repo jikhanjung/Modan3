@@ -51,6 +51,18 @@ fn call(api: &Api, request: &Value) -> Result<Reply, String> {
         Some("derive") => json(api.derive(set()?, specimen()?, get(args, "draft")?)?),
         Some("plot") => json(api.plot(set()?, get(args, "request")?)?),
         Some("shape") => json(api.shape(set()?, get(args, "request")?)?),
+        Some("change") => {
+            let (edit, kept): (_, Vec<_>) = (get(args, "edit")?, get(args, "kept")?);
+            json(api.change(set()?, edit, &kept)?)
+        }
+        Some("back") => {
+            let kept: Vec<_> = get(args, "kept")?;
+            json(api.back(get(args, "again")?, &kept)?)
+        }
+        Some("copied") => {
+            let entries: Vec<_> = get(args, "entries")?;
+            json(api.copied(set()?, &entries, get(args, "fields")?)?)
+        }
         Some("pick") => {
             let (origin, direction) = (get(args, "origin")?, get(args, "direction")?);
             json(api.pick(set()?, specimen()?, origin, direction)?)

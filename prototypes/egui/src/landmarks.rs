@@ -12,6 +12,7 @@ use glam::{Quat, Vec3};
 use modan3_study::{Mark, Region, Unit, around};
 
 use crate::draw::{self, Map};
+use crate::library::amount;
 use crate::pictures::{Ball, Loaded, Solid};
 use crate::scene::Camera;
 use crate::sketch;
@@ -22,17 +23,6 @@ use crate::theme::{
 };
 use crate::widgets::{self, Icon, Kind, text, text_within};
 use crate::{App, PAD, note, side_panel, sides};
-
-const UNDO: &str = if cfg!(target_os = "macos") {
-    "되돌리기 (Cmd+Z)"
-} else {
-    "되돌리기 (Ctrl+Z)"
-};
-const REDO: &str = if cfg!(target_os = "macos") {
-    "다시 하기 (Cmd+Shift+Z)"
-} else {
-    "다시 하기 (Ctrl+Shift+Z)"
-};
 
 pub struct Look {
     /// How the photograph lies in the window; `None` fits `frame` into it.
@@ -301,22 +291,12 @@ impl App {
         }
         x -= 8.0;
 
-        let undo = [
-            (Icon::Undo, UNDO, self.state.can_undo()),
-            (Icon::Redo, REDO, self.state.can_redo()),
-        ];
         let mut end = bar.right() - 16.0;
-        for (icon, tip, can) in undo.into_iter().rev() {
-            if widgets::icon_button(ui, pos2(end, y), icon, tip, can).clicked() {
-                if icon == Icon::Undo {
-                    self.state.undo();
-                } else {
-                    self.state.redo();
-                }
-            }
-            end -= 32.0;
+        let can = [self.state.can_undo(), self.state.can_redo()];
+        if let Some(again) = widgets::undo_buttons(ui, pos2(end, y), can) {
+            self.undo(again);
         }
-        end += 8.0;
+        end -= 56.0;
         divider(end);
         end -= 16.0;
         let set = self.state.set();
@@ -351,7 +331,7 @@ impl App {
 
         let p = ui.painter();
         // The name before anything else, but a long one leaves room for where it is.
-        let count = format!("{} / {count}", at + 1);
+        let count = format!("{} / {}", amount(at + 1), amount(count));
         let place = widgets::width(p, &count, regular(BODY)) + 12.0;
         let name = &self.state.item().name;
         let whole = widgets::width(p, name, strong(BODY));

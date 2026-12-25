@@ -239,6 +239,8 @@ struct Queue {
     jobs: Vec<(Want, Task)>,
     /// Being made, or made and not taken over yet.
     busy: HashSet<Want>,
+    /// Nobody will ask for anything any more.
+    closed: bool,
 }
 
 type Shared = Arc<(Mutex<Queue>, Condvar)>;
@@ -283,6 +285,12 @@ impl Pictures {
             std::thread::spawn(move || work(&ctx, &shared, &sender));
         }
         pictures
+    }
+
+    /// Nothing is ever made.
+    #[cfg(test)]
+    pub fn idle(ctx: &Context, sets: HashSet<u64>) -> Self {
+        Self::without_threads(ctx, sets, channel().1)
     }
 
     fn without_threads(
@@ -529,6 +537,16 @@ impl Pictures {
     }
 }
 
+/// The threads end with the window that they work for.
+impl Drop for Pictures {
+    fn drop(&mut self) {
+        let mut queue = lock(&self.shared.0);
+        queue.jobs.clear();
+        queue.closed = true;
+        self.shared.1.notify_all();
+    }
+}
+
 impl Made {
     fn shown(&self, pixels: f32) -> Option<Shown> {
         let Self::Picture(levels, region) = self else {
@@ -563,6 +581,9 @@ fn work(ctx: &Context, shared: &Shared, sender: &Sender<(Want, Made)>) {
     loop {
         let mut waiting = lock(queue);
         let (want, task) = loop {
+            if waiting.closed {
+                return;
+            }
             if let Some(job) = waiting.jobs.pop() {
                 waiting.busy.insert(job.0);
                 break job;
