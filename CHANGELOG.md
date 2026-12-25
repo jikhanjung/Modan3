@@ -6,6 +6,14 @@ convention: breaking changes bump MINOR.
 
 ## [Unreleased]
 
+## [0.0.1-alpha.5] - 2026-12-26
+
+The fifth test build for choosing the GUI toolkit, still not an application to work with. Variables such as
+sex can now be edited: change the first screen to "표" (table) and write into the cells. Changes are still not
+saved. Please try typing Korean into the cells, and copying to and from a spreadsheet. `README.txt` in the
+archive says how to start the programs and what else to look at. The programs are not code-signed, so Windows
+and macOS warn on first start.
+
 ### Added
 
 - Variables (sex, locality and so on) can be edited in both prototypes. In the table every name, value and note
