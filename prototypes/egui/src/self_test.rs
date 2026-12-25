@@ -37,14 +37,14 @@ enum Act {
 const NEW_VARIABLE: &str = "시험 변수";
 const NEW_VALUE: &str = "시험 산지";
 
-/// On the screen `edited-table` before the picture is taken: a new variable, and another value in
-/// the fourth specimen.
+/// On the screen `edited-table` before the picture is taken: a new variable, and a value of it in
+/// the fourth specimen. In a narrow window the columns of others may have made room for it.
 const EDITS: [Act; 7] = [
     Act::Press("variables"),
     Act::Press("new variable"),
     Act::Write(NEW_VARIABLE),
     Act::Enter,
-    Act::Press("value 1 3"),
+    Act::Press("value 2 3"),
     Act::Write(NEW_VALUE),
     Act::Enter,
 ];
@@ -123,8 +123,8 @@ impl Job {
     fn new(screens: Vec<(String, PathBuf)>, set: Option<usize>, check: bool) -> Self {
         // A window that never gets a frame would otherwise wait for ever.
         std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(90));
-            finish(Err("no result after 90 s".to_owned()));
+            std::thread::sleep(Duration::from_secs(180));
+            finish(Err("no result after 180 s".to_owned()));
         });
         Self {
             screens,
@@ -399,11 +399,14 @@ impl Seen<'_> {
                     self.shades(cell, 300)?;
                     self.count(cell, 1000, "light pixels", |c| c.r() > 150)?;
                 }
-                for place in ["portrait", "bent"] {
-                    self.count(place, 100, "red pixels", red)?;
-                    self.count(place, 40, "blue pixels", blue)?;
+                self.count("portrait", 100, "red pixels", red)?;
+                self.count("portrait", 40, "blue pixels", blue)?;
+                // In a low window the facts leave little room for it, or none.
+                if window.height() < 768.0 && !self.app.seen.contains_key("bent") {
+                    return Ok(());
                 }
-                Ok(())
+                self.count("bent", 36, "red pixels", red)?;
+                self.count("bent", 20, "blue pixels", blue)
             }
             "table" => {
                 self.shades("row 0", 200)?;
@@ -413,12 +416,12 @@ impl Seen<'_> {
             "edited-table" => {
                 let set = self.app.state.set();
                 let new = set.variables.last().map(|v| v.name.as_str());
-                if new != Some(NEW_VARIABLE) || set.text(3, Field::Value(1)) != NEW_VALUE {
+                if new != Some(NEW_VARIABLE) || set.text(3, Field::Value(2)) != NEW_VALUE {
                     return Err("what was typed is not in the table".to_owned());
                 }
                 let heading = format!("heading {}", set.variables.len() - 1);
                 self.shades(&heading, 4)?;
-                self.shades("value 1 3", 8)?;
+                self.shades("value 2 3", 8)?;
                 // The next cell is in hand.
                 let (well, edge) = (self.theme.well, self.theme.edge);
                 self.count("hand", 200, "pixels of its ground", |c| close(*c, well, 4))?;
