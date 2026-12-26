@@ -2,17 +2,22 @@
 
 egui and Tauri side by side, until one hits a wall (devlog P01 §0). Both show the same three screens
 (specimens, landmarks, shape space) as `docs/design.md` describes them, and call the same
-`modan3-core` functions. Nothing is saved. They are outside the main workspace: own lockfiles,
-Rust 1.95 or newer, built only by the release workflow.
+`modan3-core` functions. What is changed in an imported library is saved into a copy of it; the invented
+example is not saved. They are outside the main workspace: own lockfiles, Rust 1.95 or newer, built only by
+the release workflow.
 
 - `study/`: what the screens show, without any GUI: sets of specimens with their analysis, pictures and
-  models, and the import of a Modan2 library. Whatever both need belongs here, or in the core.
+  models, the import of a Modan2 library, the changes of tables and the saving. Whatever both need belongs
+  here, or in the core.
 - `demo/`: the invented trilobites.
 - `egui/`, `tauri/`: the windows.
 
 An imported library is copied to `PaleoBytes/Modan3 prototype` in the local data folder of the user, not
 where Modan3 itself will keep its library, and both prototypes share it. `MODAN3_PROTOTYPE_DATA` names
-another folder. A copy is replaced by the next import and removed once no program shows it.
+another folder. In it, `copy-N` with the highest number is the copy that opens. The next import makes a new
+one; an earlier one is removed once no program shows it, unless something was changed in it (then it has a
+file `changed` and stays). `copy-N.lock` is held by every program that shows the copy, `copy-N.writer` by the
+one that may change it. Up to 0.0.1-alpha.5 the copies were called `library-N` and changes were not saved.
 
 `fonts/` holds IBM Plex Sans KR and IBM Plex Sans (SIL Open Font License, `OFL.txt`), taken from the
 official packages and only unpacked from WOFF.

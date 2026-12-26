@@ -3,6 +3,7 @@
 
 import { $, addVariable, ended, finish, icon, make, moveVariable, removeVariable, rename, report, settle, state, tell, textOf } from "./state.js";
 import { back } from "./library.js";
+import { guard, refused, writes } from "./saving.js";
 
 const PANEL = $("#variables");
 const OPENER = $("#edit-variables");
@@ -10,14 +11,19 @@ const OPENER = $("#edit-variables");
 const NEW = $("form input", PANEL);
 /** Each made once: a name that is being typed must stay. */
 let rows = new Map();
+/** Whether nothing here can be changed. Then it says why below the list. */
+const fixed = () => refused(state.set, (why) => say(why));
 /** Called with a variable that has just been added. */
 let added = () => {};
 
 export function start(on) {
   added = on;
+  guard(NEW, () => state.set, (why) => say(why));
   OPENER.addEventListener("click", () => (PANEL.hidden ? open() : leave()));
   NEW.addEventListener("input", () => tell("draft"));
   PANEL.addEventListener("keydown", (e) => {
+    // It has the keys itself if no field can take them.
+    if (e.target === PANEL && writes(e)) fixed();
     if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;
     // First only the names that are being written are given up.
     if (!unfinished() && !NEW.value) return leave();
@@ -32,6 +38,7 @@ export function start(on) {
   addEventListener("click", (e) => e.detail || here(e) || putIn(), true);
   $("form", PANEL).addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (fixed()) return;
     const { set } = state;
     const name = NEW.value;
     const { why } = await add(set);
@@ -65,6 +72,16 @@ function putIn() {
   return finish(Promise.all([ended, add(state.set)]).then(([renamed, made]) => ({ why: renamed?.why ?? made.why, table: made.table ?? renamed?.table })));
 }
 
+/** Takes in the names that are being written, and the list stays as it is. */
+export async function save() {
+  if (PANEL.hidden) return;
+  const focused = PANEL.contains(document.activeElement) ? document.activeElement : null;
+  const ended = putIn();
+  focused?.focus();
+  const why = (await ended)?.why;
+  if (why) say(why);
+}
+
 /** Whether a name is being written that is no change yet. */
 export const unfinished = () => !PANEL.hidden && Boolean(NEW.value.trim() || [...rows].some(([v, { input }]) => input.value.trim() !== v.name));
 
@@ -85,6 +102,7 @@ export function open(variable = null) {
   refresh();
   place();
   const input = rows.get(variable)?.input ?? NEW;
+  if (fixed()) return PANEL.focus();
   input.focus();
   input.select();
   input.scrollIntoView({ block: "nearest" });
@@ -136,10 +154,11 @@ function say(why = "", removed = false) {
 function rowOf(v) {
   const input = make("input", { type: "text", spellcheck: false, autocomplete: "off" });
   input.setAttribute("aria-label", "변수 이름");
+  guard(input, () => state.set, (why) => say(why));
   const button = (text, content, run) => {
     const button = make("button", { type: "button", className: "button bare", title: text }, content);
     button.setAttribute("aria-label", text);
-    button.addEventListener("click", run);
+    button.addEventListener("click", () => fixed() || run());
     return button;
   };
   const enter = async (stay) => {
@@ -187,9 +206,12 @@ export function refresh() {
   OPENER.textContent = variables.length ? "변수 고치기" : "변수 더하기";
   if (PANEL.hidden) return;
   say();
+  const fixed = Boolean(state.set.refused);
+  NEW.readOnly = fixed;
   rows = new Map(variables.map((v) => [v, rows.get(v) ?? rowOf(v)]));
   variables.forEach((v, i) => {
     const { input, up, down } = rows.get(v);
+    input.readOnly = fixed;
     if (input !== document.activeElement) input.value = v.name;
     up.disabled = i === 0;
     down.disabled = i === variables.length - 1;

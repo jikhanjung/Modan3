@@ -1,10 +1,11 @@
 //! What the window asks for: the data sets, their pictures and models, and everything that
-//! has to be computed. No GUI here. What the user changes in landmarks is kept by the page, and
-//! the tables are changed here.
+//! has to be computed. No GUI here. Landmarks are changed by the page, which tells what they are
+//! now, and the tables are changed here.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use modan3_core::curve::resample;
 use modan3_core::efa::Efa;
@@ -12,18 +13,24 @@ use modan3_core::shape::Points;
 use modan3_core::warp::Grid;
 use modan3_study::{
     Entry, Ledger, Mark, Opening, Outcome, Progress, Region, Report, Set, Shelf, Study, demo,
-    opened, points,
+    explanation, opened, points,
 };
 use serde::{Deserialize, Serialize};
 
 mod details;
+mod drawn;
+mod saving;
 mod scan;
 mod space;
 mod table;
 pub use details::Details;
+use drawn::Now;
+use saving::News;
+pub use saving::{Closing, Question, Status};
 use scan::Scan;
 pub use space::{Plot, PlotRequest, Shape, ShapeRequest};
-pub use table::{Changed, Column, Edit, Kept, Table};
+use table::Answered;
+pub use table::{Changed, Column, Edit, Kept, Table, Turn};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -38,10 +45,13 @@ pub struct Api {
     state: Mutex<State>,
     /// Set, specimen and model, the last one used first.
     scans: Mutex<Vec<(u64, usize, Arc<Scan>)>>,
+    /// See [`Api::once`].
+    answered: Mutex<Answered>,
     /// The set of the file given at the start.
     given: Option<u64>,
     /// Why that could not be opened.
     notice: Option<String>,
+    news: News,
 }
 
 #[derive(Default)]
@@ -53,9 +63,13 @@ struct State {
     own: Vec<Arc<Set>>,
     /// What was changed in the tables.
     ledger: Ledger,
+    /// By the number of the set.
+    now: HashMap<u64, Now>,
     opening: Option<Opening>,
-    /// Whether it copies a library, instead of opening the last copy.
+    /// Whether it copies a library, instead of opening a copy.
     importing: bool,
+    /// Whether the user has asked for the sets that were opened last, or is waiting for them.
+    asked: bool,
     /// The last copy was opened or replaced, or there is none.
     settled: bool,
     report: Option<Report>,
@@ -72,6 +86,11 @@ pub struct Overview {
     failure: Option<String>,
     given: Option<u64>,
     notice: Option<String>,
+    asked: bool,
+    /// What there is to say about the copy on the screen, and at the start about another one with
+    /// later changes.
+    explanation: &'static str,
+    newer: Option<&'static str>,
     /// Whether a change of a table can be taken back, and one done again.
     history: [bool; 2],
 }
@@ -88,6 +107,10 @@ struct Row {
 #[derive(Serialize)]
 struct Busy {
     importing: bool,
+    /// Whether [`Api::take_over`] has something to do.
+    pub(crate) ended: bool,
+    /// Whether it replaces the sets then.
+    pub(crate) brings: bool,
     /// Files copied of all files, once they are counted.
     copied: Option<[usize; 2]>,
 }
@@ -153,8 +176,13 @@ impl From<Report> for Summary {
 }
 
 impl State {
-    /// Takes over what an import has brought, if it has ended.
-    fn settle(&mut self) {
+    fn set(&self, id: u64) -> Option<Arc<Set>> {
+        let mut all = self.imported.iter().chain(&self.own);
+        all.find(|s| s.id == id).cloned()
+    }
+
+    /// Takes over what an opening has brought, if it has ended.
+    fn settle(&mut self, news: &News) {
         let Some(outcome) = self.opening.as_ref().and_then(Opening::finished) else {
             return;
         };
@@ -163,9 +191,7 @@ impl State {
         match outcome {
             Outcome::Opened(sets, report) => {
                 self.imported = sets.into_iter().map(Arc::new).collect();
-                let all = self.imported.iter().chain(&self.own);
-                let known: Vec<u64> = all.map(|s| s.id).collect();
-                self.ledger.retain(|id| known.contains(&id));
+                self.forget();
                 self.report = report;
                 self.settled = true;
             }
@@ -174,14 +200,22 @@ impl State {
         }
         if !self.settled {
             // Nothing came of the import, but there may be an older one.
-            self.open_last();
+            self.open_last(news);
         }
     }
 
-    fn open_last(&mut self) {
-        self.importing = false;
+    /// Forgets the changes of sets that are not there any more.
+    fn forget(&mut self) {
+        let all = self.imported.iter().chain(&self.own);
+        let known: Vec<u64> = all.map(|s| s.id).collect();
+        self.ledger.retain(|id| known.contains(&id));
+        self.now.retain(|id, _| known.contains(id));
+    }
+
+    fn open_last(&mut self, news: &News) {
+        (self.importing, self.asked) = (false, false);
         let shelf = self.shelf.clone();
-        self.opening = shelf.map(|s| Opening::start(s, None, || {}));
+        self.opening = shelf.map(|s| Opening::start(s, None, news.wake()));
     }
 }
 
@@ -209,19 +243,20 @@ impl Api {
             own: own.into_iter().map(Arc::new).collect(),
             ..State::default()
         };
-        state.open_last();
+        let news = News::default();
+        state.open_last(&news);
         Self {
             state: Mutex::new(state),
             scans: Mutex::default(),
+            answered: Mutex::default(),
             given,
             notice,
+            news,
         }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.settle();
-        state
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Cheap enough to be asked for several times a second.
@@ -241,6 +276,8 @@ impl Api {
             sets: state.imported.iter().map(row(true)).chain(own).collect(),
             opening: state.opening.as_ref().map(|o| Busy {
                 importing: state.importing,
+                ended: o.ended(),
+                brings: o.brings_sets() == Some(true),
                 copied: match o.progress() {
                     Progress::Reading => None,
                     Progress::Copying(done, all) => Some([done, all]),
@@ -250,6 +287,9 @@ impl Api {
             failure: state.failure.clone(),
             given: self.given,
             notice: self.notice.clone(),
+            asked: state.asked,
+            explanation: explanation(state.imported.first().map(|set| &**set)),
+            newer: state.shelf.as_ref().and_then(Shelf::newer),
             history: state.history(),
         }
     }
@@ -258,7 +298,7 @@ impl Api {
     /// [`Api::overview`] tells how it goes.
     pub fn import(&self, database: PathBuf) {
         let mut state = self.state();
-        if state.opening.is_some() && state.importing {
+        if state.opening.is_some() && state.asked {
             return;
         }
         (state.report, state.failure) = (None, None);
@@ -266,10 +306,55 @@ impl Api {
             state.failure = Some("자료를 복사해 둘 폴더를 찾지 못했습니다.".to_owned());
             return;
         };
-        state.importing = true;
+        (state.importing, state.asked) = (true, true);
         // What was being opened from the shelf would be replaced. If this brings nothing it is
         // opened after all.
-        state.opening = Some(Opening::start(shelf, Some(database), || {}));
+        let wake = self.news.wake();
+        state.opening = Some(Opening::start(shelf, Some(database), wake));
+    }
+
+    /// Begins to open a copy that was put aside, see [`Status`], if nothing is being opened.
+    pub fn again(&self, number: u32) {
+        let mut state = self.state();
+        let shelf = state.shelf.clone().filter(|_| state.opening.is_none());
+        if let Some(shelf) = shelf {
+            (state.report, state.failure) = (None, None);
+            (state.importing, state.asked) = (false, true);
+            state.opening = Some(Opening::again(shelf, number, self.news.wake()));
+        }
+    }
+
+    /// Replaces the imported sets if an opening has ended. Until the page asks for it they stay,
+    /// since what is being written there has to go in first.
+    pub fn take_over(&self) {
+        self.state().settle(&self.news);
+    }
+
+    /// For the self-test: reads the copy again from the disk.
+    pub fn reopen(&self) -> Result<()> {
+        self.let_go()?;
+        self.state().open_last(&self.news);
+        Ok(())
+    }
+
+    /// For the self-test: gives up the copy once everything is saved.
+    pub fn let_go(&self) -> Result<()> {
+        let mut state = self.state();
+        if let Some(shelf) = &state.shelf {
+            shelf.wait(Duration::from_secs(30))?;
+        }
+        for set in state.imported.drain(..) {
+            // A picture may still be made of one of them. Until then it is not let go.
+            for _ in 0..3000 {
+                if Arc::strong_count(&set) == 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        state.forget();
+        state.report = None;
+        Ok(())
     }
 
     /// Asks an import to stop after the file that it is copying.
@@ -279,31 +364,26 @@ impl Api {
         }
     }
 
-    /// When the program ends: gives an import a moment to clean up after itself.
-    pub fn leave(&self) {
-        // Nobody would see the last copy any more.
-        self.state().settled = true;
-        self.stop();
-        let end = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < end && self.state().opening.is_some() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    fn set(&self, id: u64) -> Result<Arc<Set>> {
+        self.state().set(id).ok_or_else(|| GONE.to_owned())
     }
 
-    fn set(&self, id: u64) -> Result<Arc<Set>> {
+    /// A set, and what the page has changed in it.
+    fn set_now(&self, id: u64) -> Result<(Arc<Set>, Option<Now>)> {
         let state = self.state();
-        let mut all = state.imported.iter().chain(&state.own);
-        let set = all.find(|s| s.id == id).cloned();
-        set.ok_or_else(|| GONE.to_owned())
+        let set = state.set(id).ok_or(GONE)?;
+        Ok((set, state.now.get(&id).cloned()))
     }
 
     pub fn details(&self, set: u64) -> Result<Details> {
-        Ok(Details::from(&*self.set(set)?))
+        let (set, now) = self.set_now(set)?;
+        Ok(Details::new(&set, now.as_ref()))
     }
 
-    /// See [`details::coordinates`].
+    /// See [`drawn::coordinates`].
     pub fn coordinates(&self, set: u64) -> Result<Vec<u8>> {
-        Ok(details::coordinates(&*self.set(set)?))
+        let (set, now) = self.set_now(set)?;
+        Ok(drawn::coordinates(&set, now.as_ref()))
     }
 
     pub fn derive(&self, set: u64, specimen: usize, draft: Draft) -> Result<Derived> {

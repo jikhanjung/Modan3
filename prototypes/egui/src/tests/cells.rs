@@ -2259,6 +2259,30 @@ fn variables_are_added_named_moved_and_taken_away() {
 }
 
 #[test]
+fn the_bar_of_a_long_list_of_variables_lies_beside_its_buttons() {
+    let mut desk = table();
+    desk.click(desk.at("variables"));
+    let short = desk.app.seen["지우기 0"];
+    let field = desk.app.seen["name of variable 0"];
+    desk.key(Key::Escape, NONE);
+    for i in 3..=40 {
+        change(&mut desk, Change::Add(format!("변수 {i}")));
+    }
+    desk.click(desk.at("variables"));
+    let long = desk.app.seen["지우기 0"];
+    assert_eq!(long.size(), short.size());
+    assert!(long.right() < short.right() - 8.0, "{long:?} {short:?}");
+    // The name makes room for it.
+    assert_eq!(desk.app.seen["name of variable 0"].left(), field.left());
+    // Its last points as well.
+    desk.click(long.right_center() - vec2(1.0, 0.0));
+    assert_eq!(desk.app.state.set().variables.len(), 39);
+    desk.click(desk.app.seen["지우기 1"].right_center() - vec2(1.0, 0.0));
+    let names = desk.app.state.set().variables.iter().map(|v| &*v.name);
+    assert_eq!(names.take(2).collect::<Vec<_>>(), ["산지", "변수 4"]);
+}
+
+#[test]
 fn the_list_of_the_variables_has_the_keyboard_while_it_is_open() {
     for empty in [false, true] {
         let mut desk = table();

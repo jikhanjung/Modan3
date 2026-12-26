@@ -2,13 +2,12 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use modan3_core::curve::{CurveSpec, with_semilandmarks};
 use modan3_core::shape::Points;
 
-use crate::shelf::InUse;
+use crate::keeper::Place;
 use crate::{Model, Picture, Study};
 
 /// Marks and colours for groups. What comes after them shares one sign.
@@ -40,8 +39,9 @@ pub struct Set {
     pub decimals: usize,
     /// Or why the shapes cannot be compared, for the user.
     pub study: Result<Study, String>,
-    /// Its files must not be removed as long as anyone shows it.
-    pub(crate) _kept: Option<Arc<InUse>>,
+    /// Its place in a copy on the shelf, whose files must not be removed as long as anyone shows it.
+    /// `None` if nothing of it is kept.
+    pub(crate) kept: Option<Place>,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +70,8 @@ pub struct Variable {
     pub values: Vec<String>,
     /// Names of genera and species are written in italics.
     pub taxon: bool,
+    /// Its own through every move and rename, and when it is brought back after it was removed.
+    pub(crate) key: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -95,7 +97,7 @@ pub struct Entry {
     pub note: String,
     /// For each of [`Set::variables`] an index into its values.
     pub values: Vec<Option<usize>>,
-    /// One for each of [`Set::landmarks`].
+    /// One for each of [`Set::landmarks`]. If that is empty, as many as were placed here.
     pub landmarks: Vec<Mark>,
     /// As traced, for each of [`Set::curves`]. Empty if it is not traced.
     pub traces: Vec<Vec<[f64; 2]>>,
@@ -151,9 +153,8 @@ impl Variable {
 impl Set {
     /// One that holds nothing yet. Fill it in and call [`Set::finish`].
     pub(crate) fn new(name: impl Into<String>, depth: usize, dimension: usize) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            id: next_id(),
             name: name.into(),
             depth,
             dimension,
@@ -165,7 +166,7 @@ impl Set {
             unit: Unit::Nothing,
             decimals: 0,
             study: Err(String::new()),
-            _kept: None,
+            kept: None,
         }
     }
 
@@ -217,9 +218,10 @@ impl Set {
         out
     }
 
-    /// Landmarks and semi-landmarks, if the specimen is complete.
+    /// Landmarks and semi-landmarks, if the specimen is complete. Landmarks that the set does not
+    /// know are not part of the shapes.
     pub fn configuration(&self, entry: &Entry) -> Option<Points> {
-        let all: Vec<f64> = (entry.landmarks.iter())
+        let all: Vec<f64> = (entry.landmarks.iter().take(self.landmarks.len()))
             .map(|m| m.at().map(|at| at[..self.dimension].to_vec()))
             .collect::<Option<Vec<_>>>()?
             .concat();
@@ -431,6 +433,12 @@ pub fn points(at: &[[f64; 2]]) -> Points {
         .unwrap_or_else(|_| unreachable!("no points are always fine"))
 }
 
+/// A number that nothing else in this process has.
+pub(crate) fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A variable and which of its values each specimen has.
 pub(crate) fn variable(name: &str, column: &[Option<&str>]) -> (Variable, Vec<Option<usize>>) {
     let mut count: HashMap<&str, usize> = HashMap::new();
@@ -444,6 +452,7 @@ pub(crate) fn variable(name: &str, column: &[Option<&str>]) -> (Variable, Vec<Op
         name: name.to_owned(),
         values: values.iter().map(|v| v.0.to_owned()).collect(),
         taxon: is_taxon(name),
+        key: next_id(),
     };
     let own = column.iter().map(|v| v.and_then(|v| place.get(v).copied()));
     (variable, own.collect())
@@ -467,8 +476,16 @@ pub(crate) fn is_taxon(variable: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Numbers below the one that is asked for, the same in every run.
+    pub fn random(mut state: u32) -> impl FnMut(usize) -> usize {
+        move |below| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as usize % below
+        }
+    }
 
     fn with_values(column: &[Option<&str>]) -> Set {
         let mut set = Set::new("s", 0, 2);

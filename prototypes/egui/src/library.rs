@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use eframe::egui::{
-    Align, Color32, CursorIcon, Key, Modifiers, Painter, Pos2, Rect, Response, Role, ScrollArea,
-    Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Color32, CursorIcon, Id, Key, LayerId, Modifiers, Order, Painter, Pos2, Rect, Response,
+    Role, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 use glam::Vec3;
 use modan3_study::{Done, Entry, Field, Group, Mark, Set, Unit};
@@ -29,6 +29,7 @@ use cells::Part;
 pub use cells::{Cells, Keyboard};
 use table::{ROW, Widths, letters_of};
 use variables::Panel;
+pub use variables::new_name_id;
 
 pub struct Look {
     /// The variable that sorts the specimens into groups.
@@ -145,6 +146,11 @@ impl Look {
         }
     }
 
+    /// Whether a new variable is being named.
+    pub fn names_one(&self) -> bool {
+        self.variables.names_one()
+    }
+
     /// The variables of the set have other places now.
     pub fn moved(&mut self, done: &Done, set: &Set, way: Way) {
         let now = |v: usize| done.places.get(v).copied().flatten();
@@ -247,6 +253,7 @@ impl App {
         if !self.library.table && hand.is_some_and(|h| h.place == Part::Table) {
             self.put_down();
         }
+        self.seen.insert("specimens".to_owned(), middle);
         let chosen = widgets::pane(ui, tree, "tree", |ui| self.tree(ui, tree));
         // Before the sheet: its picture is the first that anyone wants to see.
         let wanted = widgets::pane(ui, detail, "detail", |ui| self.detail(ui, detail));
@@ -256,6 +263,7 @@ impl App {
             self.hidden_field(ui, middle.min + vec2(4.0, 4.0));
         }
         self.suggestions(ui);
+        self.fact_problem(ui);
         self.variables(ui, middle);
         self.presses(ui);
         if let Some(variable) = wanted {
@@ -489,7 +497,8 @@ impl App {
             let entry = &set.entries[*i];
             let values = entry.values.iter().zip(&set.variables);
             let values = values.filter_map(|(v, of)| Some(of.values[(*v)?].as_str()));
-            let mut words = values.chain([entry.name.as_str(), &entry.note]);
+            let note = set.line(*i, Field::Note);
+            let mut words = values.chain([entry.name.as_str(), &note]);
             words.any(|w| letters(w).contains(&query))
         };
         let mut strays = self.in_hand();
@@ -634,7 +643,8 @@ impl App {
     fn keys_are_free(&self, ui: &Ui) -> bool {
         // The list of the variables lies over the specimens.
         let covered = self.library.variables.open;
-        !self.typing && !covered && ui.memory(|m| m.focused().is_none())
+        let taken = self.typing || self.keyboard.astray || covered;
+        !taken && ui.memory(|m| m.focused().is_none())
     }
 
     /// Arrow keys go through the sheet, Enter opens the specimen that is chosen.
@@ -1065,7 +1075,7 @@ impl App {
         let own = |field: Field, label: &str| Fact {
             field: Some(field),
             font: letters_of(set, field, Align::Min).font,
-            ..Fact::new(label, set.text(selected, field), t.text)
+            ..Fact::new(label, &set.line(selected, field), t.text)
         };
         let mut facts: Vec<Fact> = Vec::new();
         for (v, variable) in set.variables.iter().enumerate() {
@@ -1221,6 +1231,31 @@ impl App {
         } else if field == Field::Note {
             text(p, at, Align::Min, "메모 쓰기", font, t.quiet);
         }
+    }
+
+    /// Why the fact in hand cannot be changed, right below it. Beside the table that stands below
+    /// the table.
+    fn fact_problem(&self, ui: &Ui) {
+        let hand = self.library.cells.hand();
+        let own = hand.is_some_and(|h| h.place == Part::Facts) && !self.library.table;
+        let (Some(why), Some(spot)) = (self.cell_problem(), self.library.cells.spot) else {
+            return;
+        };
+        if !own {
+            return;
+        }
+        let t = theme::of(ui.ctx());
+        // Over the other facts: they must not move away from under the pointer.
+        let layer = LayerId::new(Order::Foreground, Id::unique("why not"));
+        let p = ui.ctx().layer_painter(layer);
+        let min = spot.left_bottom() + vec2(0.0, 4.0);
+        let rect = Rect::from_min_size(min, vec2(spot.width(), 28.0));
+        p.add(ui.visuals().popup_shadow.as_shape(rect, 6.0));
+        let edge = Stroke::new(1.0, t.line);
+        p.rect(rect, 6.0, t.raised, edge, StrokeKind::Inside);
+        let (at, room) = (rect.left_center() + vec2(8.0, 0.0), rect.width() - 16.0);
+        let words = widgets::reason(&p, room, why);
+        widgets::text_within(&p, at, Align::Min, room, words, regular(BODY), t.alert);
     }
 
     /// The chosen specimen, large, with everything that is marked on it.

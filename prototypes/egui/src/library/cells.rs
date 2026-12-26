@@ -9,14 +9,15 @@ use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{
     Align, Align2, Area, Color32, Context, Direction, Event, EventFilter, FocusDirection, FontId,
     Frame, Galley, Id, ImeEvent, Key, LayerId, Layout as Laying, Margin, Modifiers, Order,
-    PointerButton, Pos2, Rect, Role, Sense, SurrenderFocusOn, Ui, UiBuilder, Vec2, pos2, vec2,
+    PointerButton, Pos2, Rect, Role, Sense, SurrenderFocusOn, Ui, UiBuilder, Vec2, ViewportCommand,
+    pos2, vec2,
 };
 use modan3_study::{Cell, Change, Done, Field, Set};
 
 use super::table::{Columns, ROW};
 use super::{Layout, Way, amount, letters};
 use crate::App;
-use crate::state::Screen;
+use crate::state::{Place, Screen};
 use crate::theme::{self, BODY, italic, regular};
 use crate::widgets;
 
@@ -195,6 +196,10 @@ pub struct Keyboard {
     later: Vec<Event>,
     /// Whether something is written into the cell in hand in this frame.
     given: bool,
+    /// Other sets have come while the user had the keys in use, or he has done something just after
+    /// that and was not heard. He may not have seen it yet, so until he presses something they move
+    /// nothing and change nothing.
+    pub astray: bool,
 }
 
 impl Keyboard {
@@ -215,6 +220,11 @@ impl Keyboard {
             _ => {}
         }
         true
+    }
+
+    /// Whether something that was typed still has to be taken in.
+    pub fn is_behind(&self) -> bool {
+        !self.later.is_empty()
     }
 
     /// Whether anything had the keyboard in the last frame. Escape takes that away first.
@@ -252,6 +262,52 @@ fn by_keyboard(event: &Event) -> bool {
     )
 }
 
+/// Something typed, also if it is still being composed.
+fn is_text(event: &Event) -> bool {
+    match event {
+        Event::Text(text) | Event::Ime(ImeEvent::Commit(text) | ImeEvent::Preedit { text, .. }) => {
+            !text.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Something new that the user does.
+pub(super) fn is_anew(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key { pressed: true, .. } | Event::PointerButton { pressed: true, .. }
+    )
+}
+
+/// This key with Ctrl, or with Cmd on macOS. With a Hangul keyboard it is the one at the same
+/// place.
+fn is_command(event: &Event, wanted: Key) -> bool {
+    match event {
+        Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } => *key == wanted && modifiers.command && !modifiers.alt && !modifiers.shift,
+        _ => false,
+    }
+}
+
+/// The keys that take a cell in hand if there is none.
+const ENTRANCES: [Key; 6] = [
+    Key::ArrowLeft,
+    Key::ArrowRight,
+    Key::ArrowUp,
+    Key::ArrowDown,
+    Key::Enter,
+    Key::F2,
+];
+
+fn takes_in_hand(event: &Event) -> bool {
+    matches!(event, Event::Key { key, pressed: true, .. } if ENTRANCES.contains(key))
+}
+
 /// The left button going down.
 fn is_press(event: &Event) -> bool {
     matches!(
@@ -276,10 +332,6 @@ impl Cells {
 
     pub(super) fn in_table(&self) -> Option<&Hand> {
         self.hand.as_ref().filter(|h| h.place == Part::Table)
-    }
-
-    pub(super) fn problem(&self) -> Option<&str> {
-        self.problem.as_deref()
     }
 
     /// Whether something is being written, and not only a cell held.
@@ -392,9 +444,16 @@ impl App {
         self.state.sets.iter().find(|s| s.id == self.showing)
     }
 
+    /// Why a cell cannot be changed, or was not.
+    pub(super) fn cell_problem(&self) -> Option<&str> {
+        let refused = self.state.refused_at(Place::Cells);
+        refused.or(self.library.cells.problem.as_deref())
+    }
+
+    /// What a cell shows, and what its field opens with.
     fn own_text(&self, entry: usize, field: Field) -> String {
-        let text = self.own_set().map(|s| s.text(entry, field));
-        text.unwrap_or_default().to_owned()
+        let line = self.own_set().map(|s| s.line(entry, field));
+        line.unwrap_or_default().into_owned()
     }
 
     /// The rows of the table as they were shown last.
@@ -453,6 +512,9 @@ impl App {
     /// Begins to change the text of the cell in hand, with the cursor before this letter if one is
     /// given.
     fn begin(&mut self, letter: Option<usize>) {
+        if self.library.cells.hand.is_none() || !self.state.allows(Place::Cells) {
+            return;
+        }
         let Some(set) = self.state.sets.iter().find(|s| s.id == self.showing) else {
             return;
         };
@@ -521,6 +583,11 @@ impl App {
         Some(moved)
     }
 
+    /// Puts what is written into its cell. The cell stays in hand.
+    pub fn settle_cell(&mut self) {
+        self.put_in();
+    }
+
     /// Whether something was written that is no change yet. Undo counts it as the last one.
     pub fn unfinished(&self) -> bool {
         let hand = self.library.cells.hand.as_ref();
@@ -553,9 +620,12 @@ impl App {
     /// Writes into the cells that are chosen, or below them. If the variable that sorts the
     /// specimens is among them they go elsewhere, and the hand goes to the cell below them.
     fn write(&mut self, change: Change) -> bool {
-        let Change::Write(cells) = &change else {
+        let (Change::Write(cells) | Change::Paste(cells)) = &change else {
             return false;
         };
+        if !self.state.allows(Place::Cells) {
+            return false;
+        }
         let next = self.beyond(cells.iter().map(|c| c.entry), true);
         if self.out_of_sight() {
             self.library.cells.bring_hand();
@@ -663,14 +733,25 @@ impl App {
         }
         // This counts as the last change if something was being written.
         self.put_down();
-        self.settle_new();
+        self.settle_new(false);
         if self.library.gone_in.take() == Some(false) && !again {
             return;
         }
-        let Some(done) = self.state.take_back(again) else {
-            return;
-        };
+        let done = self.state.take_back(again);
         self.follow_set();
+        let done = match done {
+            Ok(Some(done)) => done,
+            Ok(None) => return,
+            Err(why) => {
+                // Beside the sheet nothing else could say it.
+                if self.library.table {
+                    self.library.cells.problem = Some(why);
+                } else {
+                    self.notice = Some(why);
+                }
+                return;
+            }
+        };
         self.follow_variables(&done, if again { Way::Again } else { Way::Back });
         let look = &mut self.library;
         look.cells.problem = None;
@@ -827,16 +908,8 @@ impl App {
         if !self.keys_are_free(ui) {
             return;
         }
-        let keys = [
-            Key::ArrowLeft,
-            Key::ArrowRight,
-            Key::ArrowUp,
-            Key::ArrowDown,
-            Key::Enter,
-            Key::F2,
-        ];
         let pressed = |k: &Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, *k));
-        if !keys.iter().any(pressed) {
+        if !ENTRANCES.iter().any(pressed) {
             return;
         }
         let selected = self.state.selected();
@@ -863,6 +936,12 @@ impl App {
             });
         }
         self.keyboard.given = false;
+        // A row may be chosen, but nothing is in hand and nothing else has the keyboard.
+        let mut alone = here
+            && self.library.table
+            && self.library.cells.hand.is_none()
+            && !self.library.variables.open
+            && ctx.memory(|m| m.focused().is_none());
         let mut events = std::mem::take(&mut self.keyboard.later);
         events.extend(ctx.input_mut(|i| std::mem::take(&mut i.events)));
         let mut rest = Vec::with_capacity(events.len());
@@ -871,6 +950,20 @@ impl App {
         for event in events {
             if waits && by_keyboard(&event) {
                 self.keyboard.later.push(event);
+                continue;
+            }
+            if is_anew(&event) {
+                self.state.refused = None;
+            }
+            if is_command(&event, Key::S) {
+                // What was typed before it has to be taken in first, and goes in with this frame.
+                self.saving = true;
+                waits = true;
+                continue;
+            }
+            if cfg!(target_os = "macos") && is_command(&event, Key::Q) {
+                // As the button of the window: it asks if something is not saved.
+                ctx.send_viewport_cmd(ViewportCommand::Close);
                 continue;
             }
             let hand = here && self.library.cells.hand.is_some();
@@ -887,17 +980,23 @@ impl App {
                 self.cell_event(ctx, &event);
                 continue;
             }
-            // What is typed after it belongs to what was pressed.
-            waits |= here && is_press(&event);
+            // A cell that must not be changed does not take in a letter.
+            let begins = hand && is_text(&event) && !self.library.cells.writing();
+            if begins && !self.state.allows(Place::Cells) {
+                continue;
+            }
+            // Nobody takes these. If they came to the field of the cell that the next key takes in
+            // hand, they would be written over its text.
+            if alone && by_keyboard(&event) && !matches!(event, Event::Key { .. }) {
+                continue;
+            }
+            // What is typed after it belongs to what was pressed, or to the cell that is taken in
+            // hand.
+            waits |= here && is_press(&event) || alone && takes_in_hand(&event);
+            alone &= !waits;
             if hand && by_keyboard(&event) && !matches!(event, Event::Key { pressed: false, .. }) {
                 fed = true;
-                self.keyboard.given |= match &event {
-                    Event::Text(text)
-                    | Event::Ime(ImeEvent::Commit(text) | ImeEvent::Preedit { text, .. }) => {
-                        !text.is_empty()
-                    }
-                    _ => false,
-                };
+                self.keyboard.given |= is_text(&event);
             }
             rest.push(event);
         }
@@ -959,6 +1058,7 @@ impl App {
     fn cell_event(&mut self, ctx: &Context, event: &Event) {
         self.library.cells.problem = None;
         match event {
+            Event::Cut if !self.state.allows(Place::Cells) => {}
             Event::Copy | Event::Cut => {
                 let [(rows, fields), _] = self.chosen();
                 ctx.copy_text(self.state.set().copied(&rows, &fields));
@@ -1375,6 +1475,11 @@ impl App {
             widgets::text(ui.painter(), at, Align::Min, letters.hint, font, ink);
         }
         cells.text = Some((out.galley, out.galley_pos));
+        if held && hand.draft != before && set.writable().is_err() {
+            // Whatever it was that came this far.
+            hand.draft = before;
+            return;
+        }
         let changed = hand.draft != before;
         if changed || (held && given) {
             cells.problem = None;

@@ -40,6 +40,11 @@ export function back(again) {
   setCounts(last.s.set, counts);
   return last.s;
 }
+/** The set that `back` would change. */
+export function next(again) {
+  const steps = again ? undone : past;
+  return steps[steps.length - 1]?.s.set;
+}
 export const canUndo = () => past.length > 0;
 export const canRedo = () => undone.length > 0;
 

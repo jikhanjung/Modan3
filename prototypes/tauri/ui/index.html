@@ -19,6 +19,7 @@
       <div id="views" class="choice"></div>
     </div>
     <div id="history">
+      <span id="saving" role="status" hidden></span>
       <button id="undo" class="button bare square" title="되돌리기" aria-label="되돌리기"><svg class="icon" viewBox="0 0 20 20"><path d="M7 4 3.5 7.5 7 11M4 7.5h7.5a4.2 4.2 0 0 1 0 8.4H8"/></svg></button>
       <button id="redo" class="button bare square" title="다시 하기" aria-label="다시 하기"><svg class="icon" viewBox="0 0 20 20"><path d="M13 4 16.5 7.5 13 11M16 7.5H8.5a4.2 4.2 0 0 0 0 8.4H12"/></svg></button>
     </div>
@@ -34,8 +35,7 @@
     <div id="tree" role="tree" aria-label="자료"></div>
     <div id="import">
       <div id="brought" role="status" hidden>
-        <p></p>
-        <p id="lost"></p>
+        <div></div>
         <button id="not-moved" class="link"></button>
       </div>
       <p id="failure" class="alert" role="alert" hidden></p>
@@ -45,8 +45,10 @@
         <div class="progress"><span></span></div>
         <button class="button">그만두기</button>
       </div>
-      <p class="quiet">원본은 읽기만 하고, 여기서 고친 것은 저장하지 않습니다.</p>
+      <button id="aside" class="link" hidden></button>
+      <p id="explanation" class="quiet"></p>
     </div>
+    <div id="copies" class="floating" role="dialog" aria-labelledby="aside" hidden><ul></ul></div>
     <div id="warnings" class="floating" role="dialog" aria-label="그대로 옮기지 못한 것" hidden>
       <div class="head"><h2>그대로 옮기지 못한 것</h2><button class="button">닫기</button></div>
       <ul></ul>
@@ -77,7 +79,7 @@
     </div>
     <p id="table-foot" role="status" hidden></p>
     <p id="none" class="empty" hidden></p>
-    <div id="variables" class="floating" role="dialog" aria-label="변수" hidden>
+    <div id="variables" class="floating" role="dialog" aria-label="변수" tabindex="-1" hidden>
       <ul></ul>
       <form>
         <label class="field"><input type="text" placeholder="새 변수 이름" aria-label="새 변수 이름" autocomplete="off" spellcheck="false"></label>
@@ -91,6 +93,7 @@
     <div id="facts">
       <h1></h1>
       <dl></dl>
+      <p id="refusal" class="alert" role="alert" hidden></p>
       <button class="button primary">랜드마크 편집</button>
     </div>
     <div id="bent">
@@ -155,5 +158,13 @@
     </div>
   </aside>
 </main>
+
+<div id="closing" hidden>
+  <div role="alertdialog" aria-modal="true" aria-labelledby="closing-what" aria-describedby="closing-why">
+    <h2 id="closing-what"></h2>
+    <p id="closing-why"></p>
+    <div><button class="button primary">다시 해 보기</button><button class="button">저장하지 않고 닫기</button><button class="button">돌아가기</button></div>
+  </div>
+</div>
 <script type="module" src="main.js"></script>
 </html>

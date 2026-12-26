@@ -1,12 +1,14 @@
 // --self-test (see src/main.rs): goes through the screens and looks whether the content is
 // really there. The release workflow runs it on the packaged programs.
 
-import { $, $$, addVariable, ask, choose, current, enter, inTurn, invoke, library, moveVariable, paste, rename, state, tell, textOf, write } from "./state.js";
+import { $, $$, addVariable, ask, bytesOf, choose, copied, current, enter, inTurn, invoke, library, look, lookAgain, moveVariable, paste, rename, state, tell, textOf, trouble, write } from "./state.js";
 import { wires } from "./draw.js";
 import { inside as plate } from "./landmarks.js";
 import { photograph } from "./pictures.js";
 import { inside as plot } from "./space.js";
+import * as hands from "./hands.js";
 import { setMode } from "./library.js";
+import { attend, settled, status } from "./saving.js";
 import { Camera, ball, behind, multiply, normal, paintMesh, ready, renderer, transpose, turn } from "./surface.js";
 import { hold } from "./table.js";
 
@@ -49,6 +51,8 @@ export async function run(show, imported) {
     await new Promise((done) => setTimeout(done, 200));
     await inTurn(() => {});
   };
+  /** When presses and keys are heard again, after new sets have come. */
+  const heard = () => new Promise((done) => setTimeout(done, 600));
   /** Switches something off and on again and counts, for each place, the pixels that it had. */
   const drawn = async (canvas, off, on, places) => {
     const all = () => canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
@@ -149,8 +153,18 @@ export async function run(show, imported) {
     await givenUp(set);
     await names(set);
     await facts(set);
+    await onlyShown(set);
     choose(first);
     setMode("sheet");
+    const { picture } = first;
+    trouble(first, "picture", "시험");
+    check(!first.picture && first.problem.includes("시험"), first.problem);
+    await lookAgain([first]);
+    check(first.picture === picture && !first.problem, "a photograph that could not be read for a moment");
+    // Also as Tauri gives them once the web view has refused bytes.
+    const bytes = bytesOf(await invoke("coordinates", { set: set.id }));
+    const numbers = new Float64Array(bytesOf(Array.from(new Uint8Array(bytes))));
+    check(first.landmarks.flat().every((v, i) => v === numbers[i]), "coordinates that come as single bytes");
 
     show("landmarks");
     const { landmarks } = first;
@@ -189,6 +203,37 @@ export async function run(show, imported) {
     key("z", { ctrlKey: true });
     await painted();
     check(String(first.landmarks[0]) === String([x0, y0]), "undone");
+
+    // As if other sets had come here while somebody types. He does not see that at once.
+    const mouse = (what, buttons) => canvas.dispatchEvent(new PointerEvent(what, { bubbles: true, buttons }));
+    const theme = () => document.documentElement.dataset.theme;
+    const before = theme();
+    hands.ignore(true);
+    key("PageDown");
+    mouse("pointerdown", 1);
+    hands.hear(true, true);
+    await heard();
+    // The button that was pressed too early is let go now.
+    $("#theme").click();
+    mouse("pointerup", 0);
+    key("PageDown");
+    check(current() === first && theme() === before, "what was meant for other sets does nothing");
+    key("Escape");
+    key("PageDown");
+    check(current() === set.specimens[1], "after Escape the keys are heard again");
+    choose(first);
+    // Nothing was in his hands when they came, but he has begun something a moment later.
+    hands.ignore(true);
+    hands.hear(true, false);
+    mouse("pointerdown", 1);
+    mouse("pointerup", 0);
+    await heard();
+    key("PageDown");
+    check(current() === first, "nor does what follows a press that was dropped");
+    key("Escape");
+    key("PageDown");
+    check(current() === set.specimens[1], "and after Escape the keys are heard once more");
+    choose(first);
 
     report.push(`WebGL: ${renderer()}`);
     await enter(scans.id);
@@ -367,6 +412,10 @@ export async function run(show, imported) {
   }
 
   /** Goes back to the state without changes. */
+  const takeOneBack = () => {
+    $("#undo").click();
+    return painted();
+  };
   async function takeBack() {
     // One after the other, since the button does nothing once all is taken back.
     for (let i = 0; i < 50 && library.history[0]; i++) {
@@ -532,14 +581,16 @@ export async function run(show, imported) {
   async function unchanged(set) {
     const [s, other] = set.specimens;
     const [, v] = set.variables;
-    // There is something to do again.
+    // As a spreadsheet copies a cell with two lines.
+    await paste(set, [s], ["note"], [1, 1], '"왼쪽 부서짐\n재측정 필요"');
+    // There is something to do again, which every other change would end.
     await write(set, [s], ["name"], "시험");
-    await takeBack();
-    const { note } = s;
-    // Only an import brings such a note, so Rust does not know this one.
-    const lines = "왼쪽 부서짐\n재측정 필요";
-    s.note = lines;
-    const same = () => s.note === lines && !s.written.size && String(library.history) === "false,true";
+    await takeOneBack();
+    const same = async () => {
+      await painted();
+      const text = await copied(set, [s], ["note"]);
+      return text.includes("부서짐\n재측정") && s.note === "왼쪽 부서짐 재측정 필요" && String(library.history) === "true,true";
+    };
     // In a field of macOS these delete what is selected, and in a cell in hand that is all of it.
     hold({ s, field: v });
     for (const key of ["k", "h", "d"]) if (press(key, undefined, { ctrlKey: true })) letters("");
@@ -551,32 +602,25 @@ export async function run(show, imported) {
     press("Enter");
     check(document.activeElement.value === "왼쪽 부서짐 재측정 필요", `a note of two lines in one: ${document.activeElement.value}`);
     press("Enter");
-    await painted();
-    check(same(), "it is left with Enter");
+    check(await same(), "it is left with Enter");
     if (document.hasFocus()) {
-      s.note = lines;
       hold({ s, field: "note" });
       press("Enter");
       outside();
-      await painted();
-      check(same(), "and with a click elsewhere");
+      check(await same(), "and with a click elsewhere");
     }
     const fact = () => $$("#facts .value").find((value) => value.field === "note");
     choose(s);
     await painted();
-    s.note = lines;
     fact().click();
     press("Enter");
-    await painted();
-    check(same(), "also among the facts");
+    check(await same(), "also among the facts");
     if (document.hasFocus()) {
-      s.note = lines;
       fact().click();
       outside();
-      await painted();
-      check(same(), "and there with a click elsewhere");
+      check(await same(), "and there with a click elsewhere");
     }
-    s.note = note;
+    await takeBack();
 
     // Somebody may begin to write before Rust has answered. The field still shows the old text.
     hold({ s: other, field: v });
@@ -809,6 +853,28 @@ export async function run(show, imported) {
     await takeBack();
     check(set.variables.length === old && !$("#sheet").hidden, "taken back without leaving the sheet");
     setMode("table");
+  }
+
+  /** A set that another window changes. */
+  async function onlyShown(set) {
+    setMode("sheet");
+    await painted();
+    set.refused = ["까닭", "까닭"];
+    const fact = $$("#facts .value").find((value) => textOf(current(), value.field));
+    const text = textOf(current(), fact.field);
+    fact.click();
+    const input = document.activeElement;
+    const selected = input.value?.slice(input.selectionStart, input.selectionEnd);
+    check(input.readOnly && selected === text && $("#refusal").textContent === "까닭" && !$("#refusal").hidden, `${selected} can be copied, and why it cannot be changed stands below it`);
+    press("Escape");
+    check($("#refusal").hidden && $("#facts .writer").hidden, "until the next key");
+    setMode("table");
+    $("#edit-variables").click();
+    check($("#variables > p").textContent === "까닭", "the list of the variables says it too");
+    set.refused = null;
+    $("#edit-variables").click();
+    await painted();
+    check($("#variables").hidden, "and closes");
   }
 
   /** What a camera calculates, for many of them: in perspective a place at the depth z is
@@ -1056,13 +1122,110 @@ export async function run(show, imported) {
     }
   }
 
+  /** All that is saved of a set, as the page has it. */
+  const all = (set) =>
+    JSON.stringify([
+      set.variables.map((v) => v.name),
+      set.counts,
+      set.specimens.map((s) => [s.name, s.note, set.variables.map((v) => textOf(s, v)), s.landmarks.map((p, i) => p ?? s.absent[i]), s.traces]),
+    ]);
+  /** Through the disk: the library is changed as a user does it, let go of and read again. */
+  async function saved() {
+    const own = library.sets.filter((row) => row.imported && row.specimens).map((row) => row.name);
+    let set;
+    for (const row of library.sets.filter((row) => row.imported && row.specimens)) {
+      await enter(row.id);
+      // The one with the most to change.
+      const { specimens, curves } = state.set;
+      const rank = [!state.set.solid, curves.some((c) => !c.closed), specimens.some((s) => s.landmarks.filter(Boolean).length > 2)].filter(Boolean).length;
+      if (!set || rank > set.rank) set = Object.assign(state.set, { rank });
+    }
+    const place = own.indexOf(set.name);
+    await enter(set.id);
+    show("library");
+    setMode("table");
+    const before = all(set);
+    check($("#saving").textContent === "", "nothing is said about saving before a change");
+
+    const { specimen: s } = $("#table tr.item");
+    hold({ s, field: "note" });
+    letters("저장 시험");
+    press("Enter");
+    const value = `값 ${Date.now()}`;
+    await addVariable(set, "저장 시험");
+    const v = set.variables[set.variables.length - 1];
+    hold({ s, field: v });
+    letters(value);
+    // It goes in although nothing ends the writing.
+    press("s", undefined, { code: "KeyS", ctrlKey: true });
+    await settled();
+    await write(set, set.specimens, [v], "이것은 되돌린다");
+    await takeOneBack();
+    check(textOf(s, v) === value && s.note === "저장 시험", "a note, a variable and its value");
+
+    const marked = [...set.specimens].sort((a, b) => b.landmarks.filter(Boolean).length - a.landmarks.filter(Boolean).length)[0];
+    choose(marked);
+    show("landmarks");
+    await painted();
+    const key = (key, more) => document.body.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, ...more }));
+    const row = (i) => $$("#points .row")[i];
+    const [first, second] = marked.landmarks.flatMap((p, i) => (p && row(i) ? [i] : []));
+    if (first !== undefined) {
+      const [x] = marked.landmarks[first];
+      row(first).click();
+      key("ArrowRight");
+      key("ArrowDown", { shiftKey: true });
+      check(marked.landmarks[first][0] > x, `a landmark goes from ${x} to ${marked.landmarks[first][0]}`);
+    }
+    if (second !== undefined) {
+      row(second).click();
+      $("#erase").click();
+      await painted();
+      $$("#hint button").find((button) => button.textContent === "없는 점으로 두기")?.click();
+      check(!marked.landmarks[second] && (set.free || marked.absent[second]), "a landmark that is not there");
+    }
+    const curve = set.curves.findIndex((c) => !c.closed);
+    if (curve >= 0 && !set.solid) {
+      const [, more] = $$(`#curves .row:nth-child(${curve + 1}) .stepper button`);
+      const { count } = set.curves[curve];
+      for (let i = 0; i < 3; i++) more.click();
+      check(set.counts[curve] === count + 3, `${count + 3} semi-landmarks`);
+      // The three are one step.
+      $("#undo").click();
+      check(set.counts[curve] === count, "taken back");
+      more.click();
+    }
+    const now = all(set);
+    await settled();
+    attend();
+    await until(() => status.of === set && status.words === "저장됨" && !status.unsaved, "the disk");
+    check(!status.trouble && !status.left_out && now !== before, "all of it is saved");
+
+    await invoke("self_test_reopen");
+    await look();
+    await until(() => !library.opening && library.sets.some((row) => row.imported), "the copy");
+    const rows = library.sets.filter((row) => row.imported && row.specimens);
+    await enter(rows[place].id);
+    check(state.set !== set && !state.set.refused && all(state.set) === now, "everything is there again");
+    check(!state.set.specimens.some((s) => s.changed), "and is what is analysed now");
+    show("library");
+    setMode("table");
+    await painted();
+    await save("saved-table", painting($("#table")));
+    setMode("sheet");
+  }
+
   try {
     check(korean(), "Korean glyphs");
     if (imported) {
       await until(() => !library.opening && library.sets.some((row) => row.imported && row.id === state.set.id), "the import");
+      await heard();
     }
     await example();
-    if (imported) await brought();
+    if (imported) {
+      await brought();
+      await saved();
+    }
   } catch (e) {
     check(false, String(e));
   }

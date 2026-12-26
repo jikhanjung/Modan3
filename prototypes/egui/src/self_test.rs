@@ -7,17 +7,19 @@ use std::collections::{HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     Color32, ColorImage, Context, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rangef, Rect,
     Vec2,
 };
 
-use crate::App;
-use modan3_study::{Field, Set};
+use modan3_core::library::{LandmarkValue, Library, Trace};
+use modan3_study::{Field, Mark, Set, Shelf, points};
 
+use crate::App;
 use crate::landmarks::DOT_OF_FOUR;
+use crate::opening::Import;
 use crate::scene::Camera;
 use crate::state::{Marks as _, Screen};
 use crate::theme::{self, Theme};
@@ -51,6 +53,40 @@ const EDITS: [Act; 7] = [
 /// After it both are taken back.
 const UNDOES: [Act; 2] = [Act::Press("undo"), Act::Press("undo")];
 
+/// In a library of its own: a value, a new variable, and a note that is taken back.
+const WRITTEN: [Act; 11] = [
+    Act::Press("value 0 3"),
+    Act::Write(NEW_VALUE),
+    Act::Enter,
+    Act::Press("variables"),
+    Act::Press("new variable"),
+    Act::Write(NEW_VARIABLE),
+    Act::Enter,
+    Act::Press("note 1"),
+    Act::Write("이 메모는 되돌립니다"),
+    Act::Enter,
+    Act::Press("undo"),
+];
+/// A coordinate of the landmark in hand, and the number of semi-landmarks of a curve.
+const PLACED: [Act; 4] = [
+    Act::Press("field x"),
+    Act::Write("7"),
+    Act::Enter,
+    Act::Press("more 0"),
+];
+
+/// How far the library is that is changed and opened again.
+enum Round {
+    Begin,
+    Opened,
+    Write(String),
+    Place(String),
+    Save(Instant),
+    /// What was in it when it was let go, and since when it is to be opened again.
+    Again(String, Instant),
+    Compare(String, Instant),
+}
+
 pub struct Job {
     /// Name and file of each screen still to come, the next one at the end.
     screens: Vec<(String, PathBuf)>,
@@ -66,6 +102,7 @@ pub struct Job {
     /// The table as it was, once it has been edited and looked at.
     before: Option<String>,
     looked_at: bool,
+    round: Round,
 }
 
 /// Where a library that is only looked at for a test or a picture is imported to.
@@ -105,6 +142,8 @@ impl Job {
                 "imported-3d",
             ]);
         }
+        // Last, since it takes the place of a library that was imported.
+        names.extend(["saved", "saved-again"]);
         let screens = names.iter().rev();
         let file = |n: &str| dir.join(format!("egui-{n}.ppm"));
         let screens = screens.map(|n| ((*n).to_owned(), file(n))).collect();
@@ -136,6 +175,7 @@ impl Job {
             acts: (0, 0),
             before: None,
             looked_at: false,
+            round: Round::Begin,
         }
     }
 
@@ -193,7 +233,7 @@ impl Job {
     /// Edits the table, or takes that back once it was looked at. `false` when all is done.
     fn edit(&mut self, app: &App) -> Result<bool, String> {
         if self.before.is_none() {
-            self.before = Some(table_of(app));
+            self.before = Some(contents(app));
         }
         if !self.looked_at {
             return self.act(app, &EDITS);
@@ -201,11 +241,102 @@ impl Job {
         if self.act(app, &UNDOES)? {
             return Ok(true);
         }
-        let same = self.before.take() == Some(table_of(app));
+        let same = self.before.take() == Some(contents(app));
         if !same || app.state.can_take_back(false) {
             return Err("the table is not as it was".to_owned());
         }
         Ok(false)
+    }
+
+    /// Changes a library as a user does, lets it go and opens it again. `false` as long as there
+    /// is nothing to look at.
+    fn go_round(&mut self, ctx: &Context, app: &mut App) -> Result<bool, String> {
+        const LONGEST: Duration = Duration::from_secs(30);
+        let folder = folder().join("round");
+        let own = |app: &App| match (app.state.imported(), app.state.sets.first()) {
+            (1, Some(set)) => Ok(set.writable()),
+            (n, _) => Err(format!("{n} sets instead of one")),
+        };
+        let mut ready = false;
+        self.round = match std::mem::replace(&mut self.round, Round::Begin) {
+            Round::Begin => {
+                invent(&folder.join("copy-1")).map_err(|e| e.to_string())?;
+                exchange(ctx, app, Some(Shelf::at(folder)));
+                Round::Opened
+            }
+            Round::Opened => {
+                own(app)??;
+                app.state.choose_set(0);
+                app.state.screen = Screen::Library;
+                app.follow_set();
+                app.library.table = true;
+                self.acts = (0, 0);
+                Round::Write(contents(app))
+            }
+            Round::Write(before) if self.act(app, &WRITTEN)? => Round::Write(before),
+            Round::Write(before) => {
+                let set = app.state.set();
+                let new = set.variables.last().map(|v| v.name.as_str());
+                let written = set.text(3, Field::Value(0)) == NEW_VALUE;
+                if new != Some(NEW_VARIABLE) || !written || !set.text(1, Field::Note).is_empty() {
+                    return Err("what was typed is not in the table".to_owned());
+                }
+                app.state.screen = Screen::Landmarks;
+                app.state.choose(0);
+                app.state.mark = Some(1);
+                self.acts = (0, 0);
+                Round::Place(before)
+            }
+            Round::Place(before) if self.act(app, &PLACED)? => Round::Place(before),
+            Round::Place(before) => {
+                let old = Mark::At([40.0, 50.0, 0.0]);
+                if app.state.item().landmarks[1] == old || app.state.semi(0) != 11 {
+                    return Err("the landmark or the curve is as it was".to_owned());
+                }
+                if before == contents(app) {
+                    return Err("nothing has changed".to_owned());
+                }
+                Round::Save(Instant::now())
+            }
+            Round::Save(since) => match app.import.shelf().and_then(Shelf::unsaved) {
+                Some(why) if since.elapsed() > LONGEST => return Err(why),
+                Some(_) => Round::Save(since),
+                None => {
+                    ready = true;
+                    Round::Again(contents(app), Instant::now())
+                }
+            },
+            Round::Again(kept, since) => {
+                exchange(ctx, app, Some(Shelf::at(folder)));
+                Round::Compare(kept, since)
+            }
+            Round::Compare(kept, since) => {
+                app.state.choose_set(0);
+                app.state.screen = Screen::Library;
+                app.follow_set();
+                app.library.table = true;
+                match own(app)? {
+                    Err(why) if since.elapsed() > LONGEST => return Err(why.to_owned()),
+                    // The end of the one before may take a moment.
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(100));
+                        Round::Again(kept, since)
+                    }
+                    Ok(()) if app.state.can_undo() || app.state.can_take_back(false) => {
+                        return Err("there is something to be taken back".to_owned());
+                    }
+                    Ok(()) => {
+                        let now = contents(app);
+                        if now != kept {
+                            return Err(format!("it was\n{kept}\nand now it is\n{now}"));
+                        }
+                        ready = true;
+                        Round::Begin
+                    }
+                }
+            }
+        };
+        Ok(ready)
     }
 
     fn next_screen(&mut self) {
@@ -227,10 +358,17 @@ impl Job {
         if let Some(why) = app.import.problem() {
             finish(Err(why.to_owned()));
         }
-        if self.calm == 0
-            && let Err(e) = open(app, &name, self.set)
-        {
-            finish(Err(format!("{name}: {e}")));
+        if self.calm == 0 {
+            let ready = if self.check && name.starts_with("saved") {
+                self.go_round(ctx, app)
+            } else {
+                open(app, &name, self.set).map(|()| true)
+            };
+            match ready {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => finish(Err(format!("{name}: {e}"))),
+            }
         }
         if self.calm > 0 && name == "edited-table" {
             match self.edit(app) {
@@ -284,6 +422,8 @@ impl Job {
             let there = |font: &FontId| ctx.fonts_mut(|f| f.has_glyphs(font, words));
             let fonts = [theme::regular(14.0), theme::strong(14.0)];
             let korean = fonts.iter().all(there);
+            // Files that are open cannot be removed on Windows.
+            exchange(ctx, app, None);
             finish(korean.then_some(()).ok_or("no Korean glyphs".to_owned()));
         }
     }
@@ -342,14 +482,51 @@ fn open(app: &mut App, screen: &str, set: Option<usize>) -> Result<(), String> {
     Ok(())
 }
 
-/// Everything that can be written in the table of the chosen set.
-fn table_of(app: &App) -> String {
+/// Lets the library go that is open and opens the last one of this shelf.
+fn exchange(ctx: &Context, app: &mut App, shelf: Option<Shelf>) {
+    app.finish();
+    app.state.import(Vec::new(), false);
+    app.import = Import::new(ctx, shelf, None);
+}
+
+/// A library with six specimens that have three landmarks, a curve and a variable.
+fn invent(folder: &Path) -> modan3_core::Result<()> {
+    let mut library = Library::create(folder)?;
+    let set = library.add_dataset(None, "시험 자료", 2)?;
+    let marks = ["a", "b", "c"].map(|name| library.add_landmark_def(set, name, ""));
+    let curve = library.add_curve_def(set, "가장자리", false, 10)?;
+    let place = library.add_variable(set, "산지")?;
+    let marks = marks.into_iter().collect::<Result<Vec<_>, _>>()?;
+    for i in 0..6 {
+        let specimen = library.add_specimen(set, &format!("표본 {}", i + 1))?;
+        library.set_value(specimen, place, "태백")?;
+        let x = f64::from(i) * 3.0;
+        let places = [[10.0 + x, 10.0], [40.0, 50.0 + x], [90.0, 20.0]];
+        let values = marks.iter().zip(places);
+        let values = values.map(|(m, at)| (*m, Some(LandmarkValue::At(at.to_vec()))));
+        library.set_landmarks(specimen, &values.collect::<Vec<_>>())?;
+        let trace = Trace {
+            points: points(&places),
+            anchors: None,
+        };
+        library.set_trace(specimen, curve, Some(&trace))?;
+    }
+    Ok(())
+}
+
+/// Everything of the chosen set that can be changed.
+pub fn contents(app: &App) -> String {
     let set = app.state.set();
     let fields = (0..set.variables.len()).map(Field::Value);
     let fields: Vec<Field> = fields.chain([Field::Name, Field::Note]).collect();
     let entries: Vec<usize> = (0..set.entries.len()).collect();
     let names: Vec<&str> = set.variables.iter().map(|v| v.name.as_str()).collect();
-    format!("{}\n{}", names.join("\t"), set.copied(&entries, &fields))
+    let table = set.copied(&entries, &fields);
+    let shapes = set.entries.iter().map(|e| (&e.landmarks, &e.traces));
+    let shapes: Vec<_> = shapes.collect();
+    let semi = (0..set.curves.len()).map(|c| app.state.semi(c));
+    let semi: Vec<usize> = semi.collect();
+    format!("{names:?}\n{table}\n{shapes:?}\n{semi:?}")
 }
 
 fn finish(result: Result<(), String>) -> ! {
@@ -453,6 +630,15 @@ impl Seen<'_> {
                 self.numbers(1)
             }
             "3d-perspective" => self.projection(),
+            "saved" => {
+                self.shades("saving", 8)?;
+                // The second one has gone out of sight.
+                self.count("mark 0", 12, "red pixels", red)
+            }
+            "saved-again" => {
+                self.shades("heading 1", 4)?;
+                self.shades("value 0 3", 8)
+            }
             "imported-library" => {
                 self.shades("set 0", 8)?;
                 let cell = format!("cell {}", self.app.state.selected());

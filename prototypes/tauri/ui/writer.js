@@ -3,6 +3,7 @@
 
 import { clean, make, tell, textOf } from "./state.js";
 import { FONT, holds, nameIn, widthOf } from "./names.js";
+import { refused } from "./saving.js";
 
 /** Values that are offered at once. */
 const OFFERED = 7;
@@ -65,8 +66,10 @@ export class Writer {
       this.begin();
       this.offer();
     });
-    // 229 is a key that an input method has taken.
-    listen("keydown", (e) => e.keyCode !== 229 && this.on.key(e));
+    // 229 is a key that an input method has taken. It has none in a field that cannot be written in.
+    listen("keydown", (e) => (e.keyCode !== 229 || input.readOnly) && this.on.key(e));
+    // While the sets are being replaced.
+    listen("beforeinput", (e) => refused(this.s.set) && e.preventDefault());
     // If only the window has lost the focus it comes back here.
     listen("blur", () => (document.activeElement === input ? this.withdraw() : this.on.left()));
     return input;
@@ -101,7 +104,8 @@ export class Writer {
     for (const [name, on] of Object.entries(looks)) this.box.classList.toggle(name, on);
     this.input.setAttribute("aria-label", name);
     this.input.placeholder = field === "note" ? "메모 쓰기" : "";
-    // An import may bring several lines, and the field would only leave out their ends.
+    this.input.readOnly = Boolean(s.set.refused);
+    // What is written while Rust has not answered may still have several lines.
     this.was = clean(textOf(s, field));
     if (this.input.value !== this.was) this.input.value = this.was;
     this.input.focus({ preventScroll: true });

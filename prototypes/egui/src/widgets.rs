@@ -9,6 +9,8 @@ use eframe::egui::{
     WidgetInfo, pos2, vec2,
 };
 
+use modan3_study::{ELSEWHERE, ELSEWHERE_SHORT};
+
 use crate::theme::{self, BODY, DARK_ON_MOUNT, regular, strong};
 
 /// Height of buttons, fields and choices.
@@ -76,7 +78,8 @@ pub fn name_beside(
     let (rect, whole) = name_on(ui.painter(), at, align, widths, rows, words, font, color);
     if !whole {
         let id = (ui.scope_id()).with(("name", words, at.x as i32, at.y as i32));
-        ui.interact(rect, id, Sense::hover()).on_hover_text(words);
+        let line = words.replace(char::is_control, " ");
+        ui.interact(rect, id, Sense::hover()).on_hover_text(line);
     }
     rect
 }
@@ -234,6 +237,15 @@ pub fn fitting<'a>(p: &Painter, width_there: f32, font: &FontId, words: &[&'a st
     words.iter().find(fits).copied().unwrap_or(last)
 }
 
+/// Why something cannot be changed, in the words that there is room for.
+pub fn reason<'a>(p: &Painter, room: f32, why: &'a str) -> &'a str {
+    if why == ELSEWHERE {
+        fitting(p, room, &regular(BODY), &[ELSEWHERE, ELSEWHERE_SHORT])
+    } else {
+        why
+    }
+}
+
 /// Text on a specimen: with a rim, so that it needs no plate behind it.
 pub fn rimmed(p: &Painter, at: Pos2, align: Align, text: &str, font: FontId) -> Rect {
     let (pos, galley) = place(
@@ -327,6 +339,8 @@ pub enum Kind {
     /// The one thing to do next on a screen.
     Primary,
     Plain,
+    /// In a list or a question that lies over the window: that has the ground of a button itself.
+    Raised,
     /// Only its words, where there are many of them.
     Bare,
 }
@@ -337,14 +351,15 @@ pub fn button(ui: &Ui, rect: Rect, label: &str, kind: Kind) -> Response {
     let (fill, ink) = match kind {
         Kind::Primary if r.hovered() => (t.hand.gamma_multiply(0.88), t.on_hand),
         Kind::Primary => (t.hand, t.on_hand),
-        Kind::Plain | Kind::Bare if r.hovered() => (t.hover, t.text),
-        Kind::Plain => (t.raised, t.text),
+        _ if r.hovered() => (t.hover, t.text),
+        Kind::Plain | Kind::Raised => (t.raised, t.text),
         Kind::Bare => (Color32::TRANSPARENT, t.text),
     };
     let p = ui.painter();
     p.rect_filled(rect, 6.0, fill);
-    if kind == Kind::Plain {
-        p.rect_stroke(rect, 6.0, Stroke::new(1.0, t.line), StrokeKind::Inside);
+    if let Kind::Plain | Kind::Raised = kind {
+        let edge = if kind == Kind::Plain { t.line } else { t.edge };
+        p.rect_stroke(rect, 6.0, Stroke::new(1.0, edge), StrokeKind::Inside);
     }
     let font = if kind == Kind::Primary {
         strong(BODY)
@@ -705,6 +720,16 @@ pub fn search(ui: &mut Ui, rect: Rect, query: &mut String, hints: &[&str]) {
     }
 }
 
+/// How wide the rows of a list are. If it is so `long` that it has a bar they end beside that: it would
+/// take the presses on what stands at their end.
+pub fn row_width(ctx: &Context, list: f32, long: bool) -> f32 {
+    if !long {
+        return list;
+    }
+    let scroll = &ctx.global_style().spacing.scroll;
+    list - scroll.bar_inner_margin - scroll.bar_width - scroll.bar_outer_margin - 8.0
+}
+
 /// How far to scroll a list of equal rows so that row `i` is seen: not at all if it is, or else by
 /// whole rows.
 pub fn reveal(offset: f32, view: f32, row: f32, i: usize) -> f32 {
@@ -737,30 +762,28 @@ pub fn number_width(p: &Painter, words: &str) -> f32 {
     NUMBER_LABEL + width(p, words, regular(BODY)) + NUMBER_END + 2.0
 }
 
-/// A number to type, belonging to `owner`. The new value comes with Enter or when the field is
-/// left.
+/// A number to type. What is being typed is kept in `draft`. The new value comes with Enter or
+/// when the field is left, however that comes about. If the field is not `open` it only shows the
+/// number.
 pub fn number(
     ui: &mut Ui,
     rect: Rect,
     label: &str,
-    owner: impl std::hash::Hash + std::fmt::Debug,
+    draft: &mut Option<String>,
     value: Option<f64>,
     decimals: usize,
+    open: bool,
 ) -> Option<f64> {
     let t = theme::of(ui.ctx());
     let id = ui.scope_id().with(("number", label));
-    let owner = id.with(owner);
-    let shown = value.map_or(String::new(), |v| decimal(v, decimals));
     let focused = ui.memory(|m| m.has_focus(id));
-    // What is being typed must never end up at another landmark.
-    let draft: Option<(Id, String)> = ui.data(|d| d.get_temp(id));
-    let draft = draft.filter(|d| d.0 == owner);
-    let mut typed = draft.map_or_else(|| shown.clone(), |d| d.1);
+    let begun = draft.is_some();
+    let mut typed = (draft.take()).unwrap_or_else(|| shown(value, decimals));
     field_box(
         ui,
         rect,
         focused,
-        value.is_some() && ui.rect_contains_pointer(rect),
+        open && value.is_some() && ui.rect_contains_pointer(rect),
     );
     let name = rect.left_center() + vec2(10.0, 0.0);
     text(
@@ -777,7 +800,7 @@ pub fn number(
     );
     let edit = bare_edit(&mut typed, id)
         .align(egui::Align2::RIGHT_CENTER)
-        .interactive(value.is_some());
+        .interactive(open && value.is_some());
     let r = ui.put(inner, edit);
     // Already with the press, since the click may choose something else.
     let left = ui.input(|i| {
@@ -785,18 +808,29 @@ pub fn number(
         i.pointer.any_pressed() && !at.is_some_and(|at| rect.contains(at))
     });
     if r.has_focus() && !left {
-        ui.data_mut(|d| d.insert_temp(id, (owner, typed)));
+        *draft = Some(typed);
         return None;
     }
     if r.has_focus() {
         r.surrender_focus();
     }
-    ui.data_mut(|d| d.remove::<(Id, String)>(id));
     let given_up = ui.input(|i| i.key_pressed(egui::Key::Escape));
-    (focused && !given_up && typed != shown)
-        .then(|| typed.trim().replace('−', "-").parse().ok())
+    ((focused || begun) && !given_up)
+        .then(|| typed_number(&typed, value, decimals))
         .flatten()
-        .filter(|v: &f64| v.is_finite())
+}
+
+fn shown(value: Option<f64>, decimals: usize) -> String {
+    value.map_or(String::new(), |v| decimal(v, decimals))
+}
+
+/// What was typed into a [`number`], if it is one and another than was shown there.
+pub fn typed_number(typed: &str, value: Option<f64>, decimals: usize) -> Option<f64> {
+    if typed == shown(value, decimals) {
+        return None;
+    }
+    let number = typed.trim().replace('−', "-").parse().ok();
+    number.filter(|v: &f64| v.is_finite())
 }
 
 /// A number with a real minus sign, and never minus zero.
