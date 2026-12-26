@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use eframe::egui::{Color32, ColorImage, Context, TextureHandle, TextureId, TextureOptions};
+use eframe::egui::{Color32, ColorImage, Context, Event, TextureHandle, TextureId, TextureOptions};
 use glam::Vec3;
 use modan3_core::mesh::Mesh;
 use modan3_study::{Entry, Model, Picture, Region, Set, eye_distance, fitted};
@@ -253,6 +253,8 @@ pub struct Pictures {
     finished: Receiver<(Want, Made)>,
     /// With the frame in which each was needed last.
     made: HashMap<Want, (Made, u64)>,
+    /// What failed and is tried once more. The disk may only have been away for a moment.
+    doubted: HashSet<Want>,
     /// What this frame needs and does not have.
     wishes: Vec<Wish>,
     /// Since when the last frame wanted what it did not have.
@@ -304,6 +306,7 @@ impl Pictures {
             shared: Shared::default(),
             finished,
             made: HashMap::new(),
+            doubted: HashSet::new(),
             wishes: Vec::new(),
             before: HashMap::new(),
             frame: 0,
@@ -316,10 +319,21 @@ impl Pictures {
         self.frame += 1;
         self.limit = self.ctx.input(|i| i.max_texture_side).min(WHOLE);
         self.wishes.clear();
+        let back = |e: &Event| matches!(e, Event::WindowFocused(true));
+        if self.ctx.input(|i| i.events.iter().any(back)) {
+            // Somebody may have been away to bring back a disk.
+            self.try_again();
+        }
         for (want, made) in self.finished.try_iter() {
             lock(&self.shared.0).busy.remove(&want);
+            self.doubted.remove(&want);
             if !self.sets.contains(&want.set) {
                 continue;
+            }
+            if !made.failed() {
+                // Nor is the file away for the others of this specimen.
+                let own = |w: &Want| (w.set, w.item) == (want.set, want.item);
+                self.made.retain(|w, (m, _)| !(own(w) && m.failed()));
             }
             if let Kind::Detail(_) = want.kind {
                 // Only the last one is worth its memory.
@@ -327,6 +341,13 @@ impl Pictures {
             }
             self.made.insert(want, (made, self.frame));
         }
+    }
+
+    /// What could not be read is tried once more as soon as it is needed. Until it is there
+    /// nothing changes on the screen.
+    pub fn try_again(&mut self) {
+        let failed = self.made.iter().filter(|(_, (made, _))| made.failed());
+        self.doubted.extend(failed.map(|(want, _)| want));
     }
 
     /// Lets the threads work on what this frame asked for and forgets what was not needed for
@@ -375,6 +396,7 @@ impl Pictures {
     /// Drops everything of other sets, also what is still being made.
     pub fn keep(&mut self, sets: HashSet<u64>) {
         self.made.retain(|w, _| sets.contains(&w.set));
+        self.doubted.retain(|w| sets.contains(&w.set));
         self.sets = sets;
     }
 
@@ -525,9 +547,16 @@ impl Pictures {
     }
 
     fn need(&mut self, want: Want, task: impl FnOnce() -> Task) {
-        if let Some((_, used)) = self.made.get_mut(&want) {
+        let mut known = false;
+        if let Some((made, used)) = self.made.get_mut(&want) {
+            // It has just come into sight.
+            if made.failed() && *used + 1 < self.frame {
+                self.doubted.insert(want);
+            }
             *used = self.frame;
-        } else if !self.wishes.iter().any(|w| w.want == want) {
+            known = !self.doubted.contains(&want);
+        }
+        if !known && !self.wishes.iter().any(|w| w.want == want) {
             self.wishes.push(Wish {
                 want,
                 since: self.before.get(&want).copied().unwrap_or(self.frame),
@@ -548,6 +577,10 @@ impl Drop for Pictures {
 }
 
 impl Made {
+    fn failed(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+
     fn shown(&self, pixels: f32) -> Option<Shown> {
         let Self::Picture(levels, region) = self else {
             return None;
@@ -811,5 +844,44 @@ mod tests {
         let why = b.pictures.problem(&b.set, 4).unwrap();
         assert_eq!(why, "사진을 열지 못했습니다. 파일이 없습니다.");
         assert_eq!(b.pictures.problem(&b.set, 5), None);
+    }
+
+    /// The folder of the copy may be away for a moment only.
+    #[test]
+    fn what_could_not_be_read_is_tried_again_when_it_comes_into_sight() {
+        let mut b = Bench::new();
+        let fail = |b: &mut Bench, kind| {
+            let failed = Made::Failed("파일이 없습니다.".to_owned());
+            b.hand.send((b.want(kind, 4), failed)).unwrap();
+        };
+        b.frame(&[4], Some(4));
+        fail(&mut b, Kind::Thumb);
+        fail(&mut b, Kind::Whole);
+        for _ in 0..3 {
+            b.frame(&[4], Some(4));
+            // Not in every frame, or the window would never come to rest.
+            assert_eq!(b.order(), []);
+        }
+        b.frame(&[], None);
+        // Until it is there nothing changes.
+        for _ in 0..2 {
+            b.frame(&[], Some(4));
+            assert_eq!(b.order(), [(Kind::Whole, 4)]);
+            assert!(matches!(b.pictures.whole(&b.set, 4, 1.0), Loaded::Nothing));
+        }
+        fail(&mut b, Kind::Whole);
+        b.frame(&[], Some(4));
+        assert_eq!(b.order(), []);
+        // Or when something says that it may be there again.
+        b.pictures.try_again();
+        b.frame(&[], Some(4));
+        assert_eq!(b.order(), [(Kind::Whole, 4)]);
+        assert!(b.pictures.problem(&b.set, 4).is_some());
+        b.finish(b.want(Kind::Whole, 4), 64);
+        b.frame(&[], Some(4));
+        assert_eq!(b.order(), []);
+        assert!(b.pictures.whole(&b.set, 4, 1.0).ready().is_some());
+        // Nobody has asked for the small one since.
+        assert_eq!(b.pictures.problem(&b.set, 4), None);
     }
 }

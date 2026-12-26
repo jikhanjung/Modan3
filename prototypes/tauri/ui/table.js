@@ -5,6 +5,7 @@ import { $, $$, choose, copied, current, finish, groupOf, icon, latest, make, on
 import { markIcon } from "./draw.js";
 import { back, shortage, sizeText } from "./library.js";
 import { FONT, nameIn, widthOf } from "./names.js";
+import { refused, writes } from "./saving.js";
 import { unwatch, watch } from "./tiles.js";
 import { Writer } from "./writer.js";
 
@@ -529,6 +530,9 @@ function putIn(all = false, text = writer.text, stay = all) {
   take();
   say();
 }
+/** Puts in what is being written, and the cell stays in hand. */
+export const save = () => writer.typing && (nameless() || putIn(false, writer.text, true));
+
 /** Without a name there is no specimen. What to do instead Rust says, and the writing goes on. */
 function nameless() {
   if (hand.field !== "name" || writer.text.trim()) return false;
@@ -567,6 +571,10 @@ function reach(cell) {
   take();
   say();
 }
+
+/** Whether nothing here can be changed. Then the bar below says why, in the words that there is room
+ *  for. */
+const fixed = () => refused(state.set, (why = "", short) => say(widthOf(why, FONT.text) > FOOT.clientWidth - 48 ? short : why));
 
 /** What one can do now, or why something could not be done. */
 function say(why = "") {
@@ -618,6 +626,8 @@ function whileWriting(e) {
 }
 
 function whileHeld(e) {
+  // The field takes nothing then, and hears of it only here.
+  if (writes(e) && fixed()) return true;
   const mod = e.ctrlKey || e.metaKey;
   const letter = e.key.toLowerCase();
   const page = Math.max(1, Math.floor((TABLE.clientHeight - HEAD) / ROW) - 1);
@@ -628,7 +638,7 @@ function whileHeld(e) {
     if (e.shiftKey) reach(away(to ?? hand, ...step));
     else hold(away(hand, ...step));
   } else if (e.key === "Enter" || e.key === "F2") {
-    if (!mod) writer.edit(writer.text.length);
+    if (!mod && !fixed()) writer.edit(writer.text.length);
   } else if (e.key === "Tab") {
     next(e.shiftKey ? -1 : 1);
   } else if (e.key === "Delete" || e.key === "Backspace") {
@@ -679,6 +689,7 @@ function clipboard(e) {
   // While something is written it is about the letters.
   if (!hand || writer.typing || !writer.has(e)) return;
   e.preventDefault();
+  if (e.type !== "copy" && fixed()) return;
   if (e.type === "paste") {
     // Nothing at all is not an empty cell.
     if (e.clipboardData.types.includes("text/plain")) pasteText(e.clipboardData.getData("text/plain"));
@@ -793,5 +804,5 @@ function release(e) {
   // Pressed again without going elsewhere.
   const again = held?.again && !held.moved;
   letGo();
-  if (again && hand) writer.edit(writer.caret(e.clientX));
+  if (again && hand && !fixed()) writer.edit(writer.caret(e.clientX));
 }

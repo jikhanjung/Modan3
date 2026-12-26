@@ -16,7 +16,7 @@ use crate::library::amount;
 use crate::pictures::{Ball, Loaded, Solid};
 use crate::scene::Camera;
 use crate::sketch;
-use crate::state::{Marks, Tool};
+use crate::state::{Marks, Place, Tool};
 use crate::theme::{
     self, BODY, CURVE_ON_MOUNT, DARK_ON_MOUNT, HEAD, LANDMARK_ON_MOUNT, SMALL, italic, regular,
     strong,
@@ -63,6 +63,8 @@ pub struct Look {
     aim: Option<Aim>,
     /// Which way the surface faces at each landmark of the model, with the place it holds for.
     facing: Vec<([f64; 3], Vec3)>,
+    /// A coordinate that is being typed.
+    pub draft: Option<Draft>,
     /// Why what was typed for a landmark was not taken, with what it holds for: the specimen, its
     /// version and the landmark.
     pub refused: Option<(Typed, String)>,
@@ -72,6 +74,27 @@ pub struct Look {
 }
 
 type Typed = ((u64, usize), u64, Option<usize>);
+
+/// It must never end up at another landmark than the one it is typed for.
+pub struct Draft {
+    /// The specimen: its set and its place there.
+    of: (u64, usize),
+    mark: usize,
+    axis: usize,
+    text: String,
+    /// The field.
+    place: Rect,
+}
+
+impl Draft {
+    /// Whether something else than its field is pressed in this frame.
+    pub fn is_left(&self, ui: &Ui) -> bool {
+        ui.input(|i| {
+            let at = i.pointer.interact_pos();
+            i.pointer.any_pressed() && !at.is_some_and(|at| self.place.contains(at))
+        })
+    }
+}
 
 /// For a specimen in one of its versions.
 type Expected = ((u64, usize, u64), Rc<Vec<Option<[f64; 2]>>>);
@@ -119,11 +142,18 @@ impl Default for Look {
             strip_at: (None, 0.0),
             aim: None,
             facing: Vec::new(),
+            draft: None,
             refused: None,
             strip_rows: None,
         }
     }
 }
+
+/// The choices of the top bar: how many views of a model, whether what is farther away is smaller,
+/// and what is shown.
+const VIEWS: [&str; 2] = ["한 뷰", "네 뷰"];
+const DEPTHS: [&str; 2] = ["직교", "원근"];
+const CHECKS: [&str; 3] = ["곡선", "와이어프레임", "번호"];
 
 const UNIT: Ball = Ball {
     centre: [0.0; 3],
@@ -297,17 +327,35 @@ impl App {
             self.undo(again);
         }
         end -= 56.0;
-        divider(end);
-        end -= 16.0;
         let set = self.state.set();
         let solid = set.solid();
         let (curved, wired) = (!set.curves.is_empty(), !set.edges.is_empty());
+        let four = solid && self.editor.four;
+
+        // The name before anything else, but a long one leaves room for where it is.
+        let p = ui.painter();
+        let count = format!("{} / {}", amount(at + 1), amount(count));
+        let place = widgets::width(p, &count, regular(BODY)) + 12.0;
+        let whole = widgets::width(p, &self.state.item().name, strong(BODY));
+        let least = |end: f32| if end - x > place + 110.0 { place } else { 0.0 };
+        let room = |end: f32| (end - x - 8.0 - least(end)).max(0.0);
+        let views = [VIEWS, DEPTHS].map(|names| widgets::segmented_width(ui, &names) + 20.0);
+        let checks = [(CHECKS[0], curved), (CHECKS[1], wired), (CHECKS[2], !four)];
+        let checks = checks.iter().filter(|c| c.1);
+        let checks: f32 = checks.map(|c| widgets::check_width(ui, c.0) + 18.0).sum();
+        let others = 16.0 + checks + if solid { views.iter().sum() } else { 0.0 };
+        // How the set is saved is left out as a whole before anything of the name is.
+        let saving = self.saving_room(ui);
+        if saving > 0.0 && whole <= room(end - saving - others) {
+            self.show_saving(ui, pos2(end, y));
+            end -= saving;
+        }
+
+        divider(end);
+        end -= 16.0;
         let look = &mut self.editor;
         if solid {
-            for (names, second) in [
-                (["한 뷰", "네 뷰"], &mut look.four),
-                (["직교", "원근"], &mut look.perspective),
-            ] {
+            for (names, second) in [(VIEWS, &mut look.four), (DEPTHS, &mut look.perspective)] {
                 let mut chosen = usize::from(*second);
                 let width = widgets::segmented_width(ui, &names);
                 widgets::segmented(ui, pos2(end - width, y), None, &names, &mut chosen);
@@ -316,11 +364,10 @@ impl App {
             }
         }
         // Four views have no numbers anyway.
-        let four = solid && look.four;
         for (name, on, used) in [
-            ("곡선", &mut look.curves, curved),
-            ("와이어프레임", &mut look.wires, wired),
-            ("번호", &mut look.numbers, !four),
+            (CHECKS[0], &mut look.curves, curved),
+            (CHECKS[1], &mut look.wires, wired),
+            (CHECKS[2], &mut look.numbers, !four),
         ] {
             if used {
                 end -= widgets::check_width(ui, name);
@@ -329,14 +376,8 @@ impl App {
             }
         }
 
-        let p = ui.painter();
-        // The name before anything else, but a long one leaves room for where it is.
-        let count = format!("{} / {}", amount(at + 1), amount(count));
-        let place = widgets::width(p, &count, regular(BODY)) + 12.0;
+        let (least, room) = (least(end), room(end));
         let name = &self.state.item().name;
-        let whole = widgets::width(p, name, strong(BODY));
-        let least = if end - x > place + 110.0 { place } else { 0.0 };
-        let room = (end - x - 8.0 - least).max(0.0);
         let at_name = pos2(x, y);
         let font = strong(BODY);
         let r = widgets::name(ui, at_name, Align::Min, room, 1, name, font, t.text);
@@ -361,7 +402,8 @@ impl App {
     }
 
     fn editor_keys(&mut self, ui: &Ui) {
-        if self.typing || ui.memory(|m| m.focused().is_some()) || self.holding(ui) {
+        let taken = self.typing || self.keyboard.astray || self.holding(ui);
+        if taken || ui.memory(|m| m.focused().is_some()) {
             return;
         }
         let pressed = |m, k| ui.input_mut(|i| i.count_and_consume_key(m, k));
@@ -731,18 +773,18 @@ impl App {
             } else {
                 near_mark(at).and_then(|m| Some(Hold::Mark(m, marks[m]? - at)))
             };
-            match hold {
+            let free = match hold {
                 Some(Hold::Mark(m, _)) => {
-                    self.state.grab();
                     self.take(Some(m), None);
+                    self.state.grab()
                 }
                 Some(Hold::Point(c, ..)) => {
-                    self.state.grab();
                     self.take(None, Some(c));
+                    self.state.grab()
                 }
-                _ => {}
-            }
-            self.editor.hold = Some(hold.unwrap_or(Hold::Ground));
+                _ => true,
+            };
+            self.editor.hold = free.then(|| hold.unwrap_or(Hold::Ground));
         } else if r.drag_started_by(PointerButton::Middle) {
             self.editor.hold = Some(Hold::Ground);
         }
@@ -830,7 +872,8 @@ impl App {
 
     /// Whether a click can place a landmark.
     fn can_place(&self) -> bool {
-        self.state.item().next_open().is_some() || !self.state.named()
+        let open = self.state.item().next_open().is_some() || !self.state.named();
+        open && !self.state.fixed()
     }
 
     /// One thing in hand at a time.
@@ -990,7 +1033,13 @@ impl App {
         let t = theme::of(ui.ctx());
         let solid = match self.chosen_model() {
             Loaded::Waiting => return say_on_mount(ui, canvas, "불러오는 중"),
-            Loaded::Ready(solid) => Some(solid),
+            Loaded::Ready(solid) => {
+                if self.editor.bare {
+                    // It could not be opened until now.
+                    self.whole();
+                }
+                Some(solid)
+            }
             // Its landmarks alone can be looked at as well.
             Loaded::Nothing => {
                 if !self.editor.bare {
@@ -1120,9 +1169,8 @@ impl App {
                 .and_then(|at| nearest(&spots, at));
             self.editor.hold = match mark {
                 Some(m) => {
-                    self.state.grab();
                     self.take(Some(m), None);
-                    Some(Hold::Mark(m, Vec2::ZERO))
+                    self.state.grab().then_some(Hold::Mark(m, Vec2::ZERO))
                 }
                 None => Some(Hold::Ground),
             };
@@ -1343,6 +1391,9 @@ impl App {
         };
         let set = self.state.set();
         let entry = self.state.item();
+        if let Some(why) = self.state.refused_at(Place::Landmarks) {
+            return write(widgets::reason(p, all.width(), why), t.alert);
+        }
         if let Some(why) = self.problem(self.state.selected()) {
             return write(&why, t.alert);
         }
@@ -1587,8 +1638,8 @@ impl App {
         let entry = self.state.item();
         let held = self.state.mark.filter(|m| *m < entry.landmarks.len());
         let mark = held.map(|m| entry.landmarks[m]);
-        let version = self.state.version(self.state.selected());
-        let now = (self.editor.of, version, held);
+        let of = (self.state.set().id, self.state.selected());
+        let now = (of, self.state.version(of.1), held);
         self.editor.refused.take_if(|r| r.0 != now);
         let p = ui.painter();
         let at = pos2(inner.left(), y);
@@ -1641,6 +1692,7 @@ impl App {
         let count = if stacked { 1.0 } else { names.len() as f32 };
         let width = (inner.width() - gap * (count - 1.0)) / count;
         let at = mark.and_then(|m| m.at());
+        let open = !self.state.fixed();
         for (k, name) in names.iter().enumerate() {
             let shift = if stacked {
                 vec2(0.0, k as f32 * 36.0)
@@ -1649,22 +1701,72 @@ impl App {
             };
             let min = pos2(inner.left(), all.top() + 46.0) + shift;
             let rect = Rect::from_min_size(min, vec2(width, widgets::CONTROL));
-            let owner = (self.editor.of, held);
-            let typed = widgets::number(ui, rect, name, owner, at.map(|a| a[k]), decimals);
+            let own = |d: &mut Draft| (d.of, Some(d.mark), d.axis) == (of, held, k);
+            let mut draft = self.editor.draft.take_if(own).map(|d| d.text);
+            let shown = at.map(|a| a[k]);
+            let typed = widgets::number(ui, rect, name, &mut draft, shown, decimals, open);
             self.seen.insert(format!("field {name}"), rect);
-            if let (Some(value), Some(mut at), Some(m)) = (typed, at, held) {
-                at[k] = value;
-                let accepted = self.state.accepts(k, value);
-                let most = self.state.limit(k).filter(|_| !accepted);
-                self.editor.refused =
-                    most.map(|most| (now, format!("{name}는 0부터 {most}까지입니다")));
-                if accepted {
-                    self.state.move_mark(m, at);
-                }
+            if let (Some(text), Some(mark)) = (draft, held) {
+                self.editor.draft = Some(Draft {
+                    of,
+                    mark,
+                    axis: k,
+                    text,
+                    place: rect,
+                });
+            }
+            if let (Some(value), Some(m)) = (typed, held) {
+                self.type_in(m, k, value);
+            }
+            // The field does not open, but says why.
+            let id = ui.scope_id().with(("closed", k));
+            if !open && at.is_some() && ui.interact(rect, id, Sense::click()).clicked() {
+                self.state.allows(Place::Landmarks);
             }
         }
+        // Of a landmark that is no longer in hand.
+        self.editor
+            .draft
+            .take_if(|d| (d.of, Some(d.mark)) != (of, held));
         if let Some(m) = remove {
             self.state.remove_mark(m);
+        }
+    }
+
+    /// Gives a landmark of the chosen specimen a coordinate that was typed, if it can be there.
+    fn type_in(&mut self, mark: usize, axis: usize, value: f64) {
+        let Some(mut at) = (self.state.item().landmarks.get(mark)).and_then(|m| m.at()) else {
+            return;
+        };
+        at[axis] = value;
+        let accepted = self.state.accepts(axis, value);
+        let most = self.state.limit(axis).filter(|_| !accepted);
+        let item = self.state.selected();
+        let of = (self.state.set().id, item);
+        let now = (of, self.state.version(item), Some(mark));
+        let name = self.directions()[axis];
+        self.editor.refused = most.map(|most| (now, format!("{name}는 0부터 {most}까지입니다")));
+        if accepted {
+            self.state.move_mark(mark, at);
+        }
+    }
+
+    /// Takes over a coordinate that is still being typed, as if something else had been pressed.
+    pub fn settle_number(&mut self) {
+        let Some(draft) = self.editor.draft.take() else {
+            return;
+        };
+        if draft.of != (self.state.set().id, self.state.selected()) {
+            return;
+        }
+        let mark = self.state.item().landmarks.get(draft.mark);
+        let Some(at) = mark.and_then(|m| m.at()) else {
+            return;
+        };
+        let decimals = self.decimals();
+        let before = Some(at[draft.axis]);
+        if let Some(value) = widgets::typed_number(&draft.text, before, decimals) {
+            self.type_in(draft.mark, draft.axis, value);
         }
     }
 
@@ -1887,6 +1989,8 @@ impl App {
             self.state.set_semi(c, now);
         }
         self.seen.insert(format!("stepper {c}"), rect);
+        let more = rect.with_min_x(rect.right() - 28.0);
+        self.seen.insert(format!("more {c}"), more);
     }
 }
 

@@ -4,12 +4,14 @@
 use eframe::egui::text::CCursorRange;
 use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{
-    Align, Area, Color32, Context, Event, Frame, Id, Key, LayerId, Margin, Order, Pos2, Rect,
-    Response, ScrollArea, Sense, Stroke, StrokeKind, Ui, vec2,
+    Align, Area, Color32, Context, Frame, Id, Key, LayerId, Margin, Order, Pos2, Rect, Response,
+    ScrollArea, Sense, Stroke, Ui, vec2,
 };
 use modan3_study::{Change, Done, Field, Set};
 
 use super::amount;
+use super::cells::is_anew;
+use crate::state::Place;
 use crate::theme::{self, BODY, regular};
 use crate::widgets::{self, CONTROL, Icon, Kind};
 use crate::{App, note, note_height};
@@ -54,8 +56,14 @@ fn panel_id() -> Id {
     Id::unique("variables")
 }
 
-fn new_name_id() -> Id {
+pub fn new_name_id() -> Id {
     Id::unique("new variable")
+}
+
+/// Whether a field that does not open was clicked.
+fn is_clicked(ui: &Ui, field: Rect, id: Id) -> bool {
+    ui.interact(field, id.with("closed"), Sense::click())
+        .clicked()
 }
 
 /// Forgets what was in a field before, if it has got the keyboard just now: that may have been the
@@ -70,7 +78,7 @@ fn begin_anew(field: &Response) {
 
 impl Panel {
     /// Opens the list with the keyboard in the name of a variable.
-    pub fn open_at(&mut self, variable: usize) {
+    fn open_at(&mut self, variable: usize) {
         // Why a name was refused with the same press is still to be read.
         if !self.open || !self.refused {
             self.problem = None;
@@ -84,6 +92,11 @@ impl Panel {
     pub fn on_way_back(&self, ctx: &Context) -> bool {
         let back = self.back.and_then(|id| ctx.read_response(id));
         back.is_some_and(|r| r.is_pointer_button_down_on() || r.clicked())
+    }
+
+    /// Whether a new variable is being named.
+    pub fn names_one(&self) -> bool {
+        !self.new.is_empty()
     }
 
     /// Whether a variable has another name than the one that is being typed, or a new one is typed.
@@ -117,6 +130,7 @@ impl App {
                 panel.open = true;
                 panel.focus = Some(Name::New);
                 panel.problem = None;
+                self.state.allows(Place::Variables);
             }
         }
         self.seen.insert("variables".to_owned(), r.rect);
@@ -124,11 +138,23 @@ impl App {
         width
     }
 
+    /// Opens the list at a variable whose heading was clicked.
+    pub(super) fn open_variables_at(&mut self, variable: usize) {
+        self.library.variables.open_at(variable);
+        self.state.allows(Place::Variables);
+    }
+
+    /// Takes over the names that are being typed. One that is refused stays in its field.
+    pub fn settle_names(&mut self) {
+        self.settle_name(true);
+        self.settle_new(true);
+    }
+
     /// Closes the list. A name that is still being typed is taken over, also that of a new variable.
     /// If it cannot be the list stays and says why, and can be closed then.
     fn close_variables(&mut self) {
         self.settle_name(false);
-        self.settle_new();
+        self.settle_new(false);
         if !self.library.variables.refused {
             self.shut_variables();
         }
@@ -138,7 +164,7 @@ impl App {
     /// was refused just now stands at the top then.
     pub fn hide_variables(&mut self) {
         self.settle_name(false);
-        self.settle_new();
+        self.settle_new(false);
         let panel = &mut self.library.variables;
         if let Some(why) = panel.problem.take().filter(|_| panel.open) {
             self.notice = Some(why);
@@ -180,8 +206,8 @@ impl App {
     }
 
     /// Adds the variable whose name was typed, if there is one. If that cannot be the reason is
-    /// written, and the name goes.
-    pub(super) fn settle_new(&mut self) {
+    /// written, and the name goes unless it is `kept`.
+    pub(super) fn settle_new(&mut self, kept: bool) {
         let name = std::mem::take(&mut self.library.variables.new);
         if name.is_empty() {
             return;
@@ -190,7 +216,7 @@ impl App {
         if name.trim().is_empty() {
             return self.ended(before);
         }
-        let done = self.change(self.showing, Change::Add(name));
+        let done = self.change(self.showing, Change::Add(name.clone()));
         self.ended(before);
         match done {
             Ok(done) => {
@@ -202,6 +228,9 @@ impl App {
                 let panel = &mut self.library.variables;
                 panel.problem = Some(why);
                 panel.refused = true;
+                if kept {
+                    panel.new = name;
+                }
             }
         }
     }
@@ -215,13 +244,7 @@ impl App {
         if !self.library.table {
             return self.hide_variables();
         }
-        let anew = |e: &Event| {
-            matches!(
-                e,
-                Event::Key { pressed: true, .. } | Event::PointerButton { pressed: true, .. }
-            )
-        };
-        if ui.input(|i| i.events.iter().any(anew)) {
+        if ui.input(|i| i.events.iter().any(is_anew)) {
             self.library.variables.refused = false;
         }
         let panel = &self.library.variables;
@@ -255,7 +278,7 @@ impl App {
             if called {
                 // It was let go in the same frame, and has led to a name of the list.
                 self.settle_name(false);
-                self.settle_new();
+                self.settle_new(false);
             } else {
                 self.close_variables();
             }
@@ -278,7 +301,12 @@ impl App {
         let width = ui.available_width();
         let count = self.state.set().variables.len();
         let words = self.state.words;
+        // Then its fields do not open, and everything else only says why.
+        let fixed = self.state.fixed();
         let panel = &mut self.library.variables;
+        if fixed {
+            panel.focus = None;
+        }
         let back = panel.back.take().and_then(|id| ui.ctx().read_response(id));
         if back.is_some_and(|r| r.clicked()) {
             // What is being written would go in now, and be the last change.
@@ -292,23 +320,28 @@ impl App {
             let height = |w: &String| note_height(ui, width, w) + 8.0;
             text.as_ref().map_or(0.0, height)
         };
-        let problem = panel.problem.clone();
+        let refused = self.state.refused_at(Place::Variables);
+        let refused = refused.map(|why| widgets::reason(ui.painter(), width, why).to_owned());
+        let problem = refused.or(panel.problem.clone());
         let gone = removed.map(|r| r.0);
         let part = if count > 0 { PART } else { 0.0 };
-        let others = 2.0 * EDGE + LINE + part + below(&problem);
+        // The reason comes and goes with every press: nothing must move for that.
+        let least = if fixed { 28.0 } else { 0.0 };
+        let others = 2.0 * EDGE + LINE + part + below(&problem).max(least);
         let others = others + below(&gone) + if gone.is_some() { 24.0 } else { 0.0 };
 
         let mut change = None;
         if count > 0 {
             let most = ((room - others) / LINE).floor().max(1.0) * LINE;
+            let long = count as f32 * LINE > most;
+            let own = widgets::row_width(ui.ctx(), width, long);
             ScrollArea::vertical()
                 .id_salt("list of variables")
                 .auto_shrink([false, true])
                 .max_height(most)
                 .show(ui, |ui| {
                     for v in 0..count {
-                        let size = vec2(width, LINE);
-                        let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+                        let (row, _) = ui.allocate_exact_size(vec2(own, LINE), Sense::hover());
                         let own = ui.push_id(v, |ui| self.variable_row(ui, row, v, count));
                         change = own.inner.or(change.take());
                     }
@@ -334,7 +367,8 @@ impl App {
         let focused = ui.memory(|m| m.has_focus(id));
         widgets::field_box(ui, field, focused, ui.rect_contains_pointer(field));
         let edit = widgets::bare_edit(&mut panel.new, id).hint_text("새 변수 이름");
-        let r = ui.put(field.shrink2(vec2(10.0, 1.0)), edit);
+        let r = ui.put(field.shrink2(vec2(10.0, 1.0)), edit.interactive(!fixed));
+        let tried = fixed && is_clicked(ui, field, id);
         begin_anew(&r);
         if r.changed() {
             panel.problem = None;
@@ -345,14 +379,10 @@ impl App {
             panel.problem = None;
             panel.focus = Some(Name::New);
         }
-        let add = widgets::button(ui, button, "더하기", Kind::Plain);
-        // Its own ground is the same as that of the list.
-        let edge = Stroke::new(1.0, t.edge);
-        ui.painter()
-            .rect_stroke(button, 6.0, edge, StrokeKind::Inside);
+        let add = widgets::button(ui, button, "더하기", Kind::Raised);
         self.seen.insert("new variable".to_owned(), field);
         self.seen.insert("add variable".to_owned(), button);
-        if enter || add.clicked() {
+        if enter || add.clicked() || tried {
             change = Some(Change::Add(self.library.variables.new.clone()));
         }
 
@@ -398,6 +428,7 @@ impl App {
         let gone = field.with_min_x(field.right() - gone);
         let field = field.with_max_x(gone.left() - 2.0 * CONTROL - 16.0);
         let inner = field.shrink2(vec2(10.0, 1.0));
+        let fixed = self.state.fixed();
         let panel = &mut self.library.variables;
         // The click that asks for it would take the keyboard away from the field again.
         if panel.focus == Some(Name::Of(v)) && !ui.input(|i| i.pointer.any_released()) {
@@ -422,7 +453,8 @@ impl App {
         } else {
             t.text
         };
-        let r = ui.put(inner, widgets::bare_edit(&mut name, id).text_color(ink));
+        let edit = widgets::bare_edit(&mut name, id).text_color(ink);
+        let r = ui.put(inner, edit.interactive(!fixed));
         begin_anew(&r);
         if long && !focused {
             let (at, font) = (inner.left_center(), regular(BODY));
@@ -433,6 +465,10 @@ impl App {
             panel.problem = None;
         }
         self.seen.insert(format!("name of variable {v}"), field);
+        if fixed && is_clicked(ui, field, id) {
+            self.state.allows(Place::Variables);
+            ui.ctx().request_repaint();
+        }
         if !r.has_focus()
             && self
                 .library
@@ -473,6 +509,9 @@ impl App {
     }
 
     fn change_variables(&mut self, ui: &Ui, change: Change) {
+        if !self.state.allows(Place::Variables) {
+            return;
+        }
         let set = self.state.set();
         let gone = match &change {
             Change::Remove(v) => {

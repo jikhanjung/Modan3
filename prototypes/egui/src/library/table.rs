@@ -189,7 +189,7 @@ impl App {
             name,
             size: whole(unfinished.fold(sizes.max(title), f32::max) + SIDES),
             values: values.collect(),
-            notes: set.entries.iter().any(|e| !e.note.is_empty()),
+            notes: (0..set.entries.len()).any(|e| !set.line(e, Field::Note).is_empty()),
         }
     }
 
@@ -379,7 +379,7 @@ impl App {
             }
         }
         if let Some(variable) = opened {
-            self.library.variables.open_at(variable);
+            self.open_variables_at(variable);
         }
     }
 
@@ -483,7 +483,7 @@ impl App {
         }
         let ink = if look.selected { t.on_hand } else { t.text };
         let set = self.state.set();
-        let words = set.text(i, field);
+        let words = &*set.line(i, field);
         let mut inner = cell.shrink2(INSET);
         let letters = letters_of(set, field, look.align);
         if words.is_empty() {
@@ -575,8 +575,10 @@ impl App {
         p.hline(foot.x_range(), foot.top() + 0.5, Stroke::new(1.0, t.line));
         let count = range.map_or(1, Range::count);
         let cells = &self.library.cells;
-        let (words, ink) = if let Some(why) = cells.problem() {
-            (why.to_owned(), t.alert)
+        let at = pos2(foot.left() + MARGIN, foot.center().y);
+        let room = foot.width() - 2.0 * MARGIN;
+        let (words, ink) = if let Some(why) = self.cell_problem() {
+            (widgets::reason(p, room, why).to_owned(), t.alert)
         } else if cells.hand().is_none() {
             let words = "칸을 눌러 고치세요. 스프레드시트에서 복사한 것도 붙일 수 있습니다.";
             (words.to_owned(), t.quiet)
@@ -590,8 +592,6 @@ impl App {
             let words = "바로 쓰면 새로 쓰고, Enter를 누르면 고쳐 씁니다.";
             (words.to_owned(), t.quiet)
         };
-        let at = pos2(foot.left() + MARGIN, foot.center().y);
-        let room = foot.width() - 2.0 * MARGIN;
         widgets::text_within(p, at, Align::Min, room, words, regular(BODY), ink);
     }
 }

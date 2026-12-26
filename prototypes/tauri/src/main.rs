@@ -6,12 +6,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use modan3_proto_tauri::{
-    Api, Changed, Column, Derived, Details, Draft, Edit, Overview, Plot, PlotRequest, Shape,
-    ShapeRequest,
+    Api, Changed, Closing, Column, Derived, Details, Draft, Edit, Overview, Plot, PlotRequest,
+    Question, Shape, ShapeRequest, Status, Turn,
 };
 use modan3_study::{Region, Shelf};
-use tauri::ipc::Response;
-use tauri::{AppHandle, Manager as _, RunEvent, State, WebviewWindow};
+use tauri::ipc::{InvokeBody, Request, Response};
+use tauri::{AppHandle, Manager as _, RunEvent, State, WebviewWindow, WindowEvent};
 use tauri_plugin_dialog::DialogExt as _;
 
 #[tauri::command]
@@ -22,6 +22,32 @@ fn overview(api: State<'_, Api>) -> Overview {
 #[tauri::command]
 fn stop_import(api: State<'_, Api>) {
     api.stop();
+}
+
+#[tauri::command]
+fn status(api: State<'_, Api>, set: u64) -> Status {
+    api.status(set)
+}
+
+#[tauri::command]
+fn retry(api: State<'_, Api>) {
+    api.retry();
+}
+
+#[tauri::command]
+fn forget_left_out(api: State<'_, Api>) {
+    api.forget_left_out();
+}
+
+/// Opens a copy that was put aside.
+#[tauri::command]
+fn open_again(api: State<'_, Api>, number: u32) {
+    api.again(number);
+}
+
+#[tauri::command(async)]
+fn take_over(api: State<'_, Api>) {
+    api.take_over();
 }
 
 /// Lets the user choose a Modan2 library and begins to import it. The page cannot name one.
@@ -93,13 +119,39 @@ fn change(
     set: u64,
     edit: Edit,
     kept: Vec<(u64, usize)>,
+    turn: Turn,
 ) -> Result<Changed, String> {
-    api.change(set, edit, &kept)
+    api.once(turn, || api.change(set, edit, &kept))
 }
 
 #[tauri::command(async)]
-fn back(api: State<'_, Api>, again: bool, kept: Vec<(u64, usize)>) -> Result<Changed, String> {
-    api.back(again, &kept)
+fn back(
+    api: State<'_, Api>,
+    again: bool,
+    kept: Vec<(u64, usize)>,
+    turn: Turn,
+) -> Result<Changed, String> {
+    api.once(turn, || api.back(again, &kept))
+}
+
+/// The body is raw, see `Drawn::read` in src/drawn.rs.
+#[tauri::command(async)]
+fn keep_marks(api: State<'_, Api>, request: Request<'_>) -> Result<(), String> {
+    match request.body() {
+        InvokeBody::Raw(bytes) => api.keep_marks(bytes),
+        // Where the web view lets nothing but text through, Tauri sends each byte as a number.
+        InvokeBody::Json(all) => {
+            let byte = |v: u64| u8::try_from(v).unwrap_or_default();
+            let bytes = all.as_array().into_iter().flatten();
+            let bytes: Vec<u8> = bytes.filter_map(|v| v.as_u64().map(byte)).collect();
+            api.keep_marks(&bytes)
+        }
+    }
+}
+
+#[tauri::command(async)]
+fn keep_counts(api: State<'_, Api>, set: u64, counts: Vec<usize>) -> Result<(), String> {
+    api.keep_counts(set, counts)
 }
 
 #[tauri::command(async)]
@@ -139,6 +191,72 @@ async fn mesh(app: AppHandle, set: u64, specimen: usize) -> Result<Response, Str
     beside(app, move |api| api.mesh(set, specimen)).await
 }
 
+// Closing: the page is told, puts in what is being written and calls `leave`.
+
+/// Asks the page whether the window can close, and closes it if the page does not answer.
+fn ask_page(window: &WebviewWindow) {
+    let times = window.state::<Closing>().begin();
+    // Plugin commands and events would need permissions, which the page does not have.
+    let _ = window.eval("window.modan3?.close()");
+    let window = window.clone();
+    std::thread::spawn(move || {
+        if window.state::<Closing>().silent(times, Closing::PATIENCE) {
+            window.state::<Api>().end();
+            // There is no window any more if this fails.
+            let _ = window.destroy();
+        }
+    });
+}
+
+#[tauri::command]
+fn heard(closing: State<'_, Closing>, asking: bool) {
+    closing.heard(asking);
+}
+
+/// Closes the window if everything is saved, and otherwise returns what to ask the user. With
+/// `anyway` he has been asked and does without the rest.
+#[tauri::command]
+async fn leave(window: WebviewWindow, anyway: bool) -> Result<Option<Question>, String> {
+    window.state::<Closing>().answered();
+    let app = window.app_handle().clone();
+    let waited = tauri::async_runtime::spawn_blocking(move || {
+        let api = app.state::<Api>();
+        if anyway {
+            api.give_up();
+        }
+        api.leave()
+    });
+    let question = waited.await.map_err(|e| e.to_string())?;
+    if question.is_none() {
+        window.destroy().map_err(|e| e.to_string())?;
+    } else if window.is_minimized().unwrap_or_default() {
+        // It can be closed from the bar of the system. Then nobody would see the question.
+        let shown = window.unminimize().and_then(|()| window.set_focus());
+        shown.map_err(|e| e.to_string())?;
+    }
+    Ok(question)
+}
+
+/// That of Tauri, but the item that ends the program closes the window, so that the user is asked
+/// if something is not saved.
+#[cfg(target_os = "macos")]
+fn menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem};
+    let menu = Menu::default(app)?;
+    let first = menu.items()?.into_iter().next();
+    if let Some(program) = first.as_ref().and_then(|item| item.as_submenu()) {
+        // The last one is that of the system, which would end it at once.
+        if let Some(last) = program.items()?.len().checked_sub(1) {
+            program.remove_at(last)?;
+        }
+        let text = format!("Quit {}", app.package_info().name);
+        program.append(&MenuItem::with_id(app, QUIT, text, true, Some("Cmd+Q"))?)?;
+    }
+    Ok(menu)
+}
+#[cfg(target_os = "macos")]
+const QUIT: &str = "quit";
+
 /// `--self-test DIR`: ui/self_test.js goes through the screens, saves what was drawn to DIR
 /// and reports. The release workflow runs it on the packaged programs.
 #[derive(Clone)]
@@ -150,8 +268,13 @@ struct SelfTest {
 
 impl SelfTest {
     fn finish(&self, passed: bool, report: &str) -> ! {
-        if let Some(copy) = &self.copy {
-            let _ = std::fs::remove_dir_all(copy);
+        // Windows removes no file that is still open.
+        for _ in 0..20 {
+            let gone = |copy: &PathBuf| std::fs::remove_dir_all(copy).is_ok() || !copy.exists();
+            if self.copy.as_ref().is_none_or(gone) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
         let verdict = if passed { "passed" } else { "FAILED" };
         println!("{report}\nself-test {verdict}");
@@ -163,6 +286,13 @@ impl SelfTest {
 #[tauri::command]
 fn self_test(test: State<'_, Option<SelfTest>>) -> Option<bool> {
     test.as_ref().map(|t| t.copy.is_some())
+}
+
+/// Reads the copy of the library again.
+#[tauri::command(async)]
+fn self_test_reopen(test: State<'_, Option<SelfTest>>, api: State<'_, Api>) -> Result<(), String> {
+    test.as_ref().ok_or("not a self-test")?;
+    api.reopen()
 }
 
 #[tauri::command]
@@ -179,12 +309,14 @@ fn self_test_save(
 #[tauri::command]
 fn self_test_done(
     test: State<'_, Option<SelfTest>>,
+    api: State<'_, Api>,
     passed: bool,
     report: &str,
 ) -> Result<(), String> {
-    test.as_ref()
-        .ok_or("not a self-test")?
-        .finish(passed, report)
+    let test = test.as_ref().ok_or("not a self-test")?;
+    // What could not be saved is in the report.
+    let _ = api.let_go();
+    test.finish(passed, report)
 }
 
 fn main() {
@@ -227,14 +359,20 @@ fn main() {
     if let Some(library) = library {
         api.import(library);
     }
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(api)
+        .manage(Closing::default())
         .manage(test)
         .invoke_handler(tauri::generate_handler![
             overview,
+            status,
             stop_import,
             open_library,
+            open_again,
+            take_over,
+            retry,
+            forget_left_out,
             details,
             coordinates,
             derive,
@@ -242,20 +380,43 @@ fn main() {
             shape,
             change,
             back,
+            keep_marks,
+            keep_counts,
             copied,
             picture,
             mesh,
             pick,
+            heard,
+            leave,
             self_test,
+            self_test_reopen,
             self_test_save,
             self_test_done
-        ])
-        .build(tauri::generate_context!());
-    match app {
-        Ok(app) => app.run(|app, event| {
-            if let RunEvent::Exit = event {
-                app.state::<Api>().leave();
+        ]);
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(menu).on_menu_event(|app, event| {
+        if event.id() == QUIT {
+            // As with the button of the window. Without one there is nothing to end.
+            for window in app.webview_windows().values() {
+                let _ = window.close();
             }
+        }
+    });
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => app.run(|app, event| match event {
+            RunEvent::WindowEvent {
+                label,
+                event: WindowEvent::CloseRequested { api, .. },
+                ..
+            } => {
+                if let Some(window) = app.get_webview_window(&label) {
+                    api.prevent_close();
+                    ask_page(&window);
+                }
+            }
+            // Also where the system does not let anybody ask: the Dock of macOS, and logging out.
+            RunEvent::Exit => app.state::<Api>().end(),
+            _ => {}
         }),
         Err(e) => {
             eprintln!("{e}");

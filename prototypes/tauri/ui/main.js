@@ -1,12 +1,15 @@
 // The window: screens, top bar, theme and keys.
 
-import { $, $$, current, enter, flying, icon, invoke, known, library as sets, listen, look, make, report, state, tell } from "./state.js";
+import * as hands from "./hands.js";
+import { $, $$, current, enter, flying, icon, invoke, known, library as sets, listen, look, lookAgain, make, report, state, tell } from "./state.js";
+import { attend, close, replace, settled, status } from "./saving.js";
 import { readColours } from "./draw.js";
 import { FONT, nameIn, widthOf } from "./names.js";
 import { prune as prunePictures } from "./pictures.js";
 import * as library from "./library.js";
 import * as landmarks from "./landmarks.js";
 import * as space from "./space.js";
+import * as closing from "./closing.js";
 import { canRedo, canUndo, prune as pruneHistory } from "./history.js";
 
 const screens = { library, landmarks, space };
@@ -35,16 +38,19 @@ function now() {
   $("#history").hidden = screen === "space" || (screen === "landmarks" && !s);
   undoable();
   $("#now").hidden = screen === "library" || (screen === "landmarks" && !s);
+  if (screen !== "landmarks") saving(true);
   if ($("#now").hidden) return;
 
   const quiet = (text) => make("span", { className: "quiet" }, text);
   const n = (v) => v.toLocaleString("ko");
   // The name takes what the rest of the bar leaves.
-  const room = $("#bar").clientWidth - $("#bar nav").offsetWidth - $("#actions").offsetWidth - 70;
+  const room = $("#bar").clientWidth - $("#bar nav").offsetWidth - ($("#actions").offsetWidth - SAVING.offsetWidth) - 70;
   if (screen === "landmarks") {
     const count = specimens.length > 1 ? `${n(s.index + 1)} / ${n(specimens.length)}` : "";
-    const left = room - 72 - widthOf(count, FONT.text);
+    const free = room - 72 - widthOf(count, FONT.text);
     const long = widthOf(s.name, FONT.bold);
+    // Rather nothing about the saving than half a name.
+    const left = free - (saving(long <= free - savingWidth()) ? savingWidth() : 0);
     const group = library.groupMark(s, state.set.grouping, 200);
     // Beside a long name there is no room for its group.
     const both = group.length && left - 28 - widthOf(group[1].textContent, FONT.text) >= Math.min(long, 200);
@@ -60,6 +66,28 @@ function now() {
     const analysed = `표본 ${n(analysis ? specimens.filter((s) => s.analysed).length : specimens.length)}개`;
     $("#now").replaceChildren(nameIn("b", name, FONT.bold, room - widthOf(analysed, FONT.text)), quiet(analysed));
   }
+}
+const SAVING = $("#saving");
+/** The room for whatever there can be to say about the saving of this set, so that nothing moves when
+ *  that changes. The last 12 pixels are between it and the button. */
+const savingWidth = () => {
+  const { sayings } = state.set;
+  return sayings.length && Math.ceil(Math.max(...sayings.map((text) => widthOf(text, FONT.text)))) + 12;
+};
+/** Shows how the changes of the set are doing if there is `room`. Returns whether there is
+ *  something to show. */
+function saving(room) {
+  const width = room && savingWidth();
+  SAVING.hidden = !width;
+  if (!width) return false;
+  SAVING.style.width = `${width}px`;
+  sayHow();
+  return true;
+}
+function sayHow() {
+  const { of, words, failed } = status;
+  SAVING.textContent = (of === state.set && words) || "";
+  SAVING.className = failed ? "alert" : "quiet";
 }
 /** Whether there is something to take back or to do again. What is being written is the last change
  *  as soon as one of the buttons is pressed. */
@@ -102,7 +130,7 @@ setTheme();
 // Start -------------------------------------------------------------------------------------
 
 for (const button of $$("#bar nav button")) button.addEventListener("click", () => show(button.dataset.screen));
-$("#notice button").addEventListener("click", () => ($("#notice").hidden = true));
+$("#notice button").addEventListener("click", close);
 const takeBack = (again) => (screen === "library" ? library.back(again) : again ? landmarks.redo() : landmarks.undo());
 const MOD = /Mac/.test(navigator.platform) ? "Cmd" : "Ctrl";
 for (const [button, keys, again] of [["#undo", "Z", false], ["#redo", "Shift+Z", true]]) {
@@ -111,7 +139,7 @@ for (const [button, keys, again] of [["#undo", "Z", false], ["#redo", "Shift+Z",
 }
 
 const FIELD = "input:not([type=checkbox], [type=radio])";
-// The menu of the web view can load the page anew, and all changes are only here.
+// The menu of the web view can load the page anew, which forgets what can be taken back.
 addEventListener("contextmenu", (e) => e.target.closest(FIELD) || e.preventDefault());
 addEventListener("keydown", (e) => {
   // Fields have their own keys, and their own undo.
@@ -125,12 +153,58 @@ addEventListener("keydown", (e) => {
   }
 });
 
+// Ctrl+S puts in what is being written, and tries again if something could not be saved. It is
+// heard before every field, and also while the keyboard writes Korean.
+addEventListener(
+  "keydown",
+  (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || (e.code !== "KeyS" && e.key.toLowerCase() !== "s")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.repeat) save().catch(report);
+  },
+  true,
+);
+const putIn = () => screens[screen].putIn?.();
+async function save() {
+  if (!closing.asking()) putIn();
+  await settled();
+  await invoke("retry");
+  attend();
+}
+
+/** The set that the last question about saving was for. */
+let attended = null;
+/** Whether something could not be written. */
+let troubled = false;
+let arriving = Promise.resolve();
 listen((what, whose, more) => {
   if (!state.set) return;
   if (what === "draft") return undoable();
+  if (what === "room") return resized();
+  if (what === "status") {
+    sayHow();
+    // The folder is there again.
+    if (troubled && !status.trouble) lookAgain();
+    troubled = Boolean(status.trouble);
+  }
+  if (what === "chosen" && whose) lookAgain([whose]);
   if (["chosen", "specimen", "table", "library"].includes(what)) now();
   for (const s of Object.values(screens)) s.changed(what, whose, more);
-  if (what === "library") Promise.all([follow(), arrive()]).catch(report);
+  if (what === "chosen" && attended !== state.set) {
+    attended = state.set;
+    attend();
+  }
+  if (what === "library") {
+    arriving = arrive();
+    Promise.all([follow(), arriving]).catch(report);
+  }
+});
+// Somebody may have been away to bring back a disk, or to close another window that showed a copy. The
+// shelf hears of that within seconds.
+addEventListener("focus", () => {
+  lookAgain();
+  attend(5000);
 });
 const resized = () => {
   now();
@@ -150,19 +224,60 @@ let busy = false;
 for (const event of ["pointerdown", "keydown", "wheel"]) addEventListener(event, () => (busy = true), { capture: true, once: true });
 
 let following = false;
-/** Asks how far an import is until it is done. */
+/** Asks how far an import is until it is done, and then takes the new sets. */
 async function follow() {
   if (following) return;
   following = true;
-  while (sets.opening) {
-    await new Promise((done) => setTimeout(done, 150));
-    await look();
+  try {
+    while (sets.opening) {
+      const { ended, brings } = sets.opening;
+      // New sets wait until the hands rest, and as long as the window is about to close.
+      if (ended && (!brings || (!hands.rest() && !closing.going()))) {
+        await takeOver(brings);
+        continue;
+      }
+      // Also until then it can be stopped.
+      await new Promise((done) => setTimeout(done, Math.min(150, hands.rest() || 150)));
+      await look();
+      await arriving;
+    }
+  } finally {
+    following = false;
   }
-  following = false;
+}
+/** Takes what an opening has brought. If it `brings` new sets nothing can be begun any more in the
+ *  imported ones that they replace. */
+async function takeOver(brings) {
+  const before = state.set;
+  // Whether another set will be shown, as `arrive` decides it. If not, nobody is disturbed.
+  const others = brings && (sets.asked || !busy || sets.sets.some((row) => row.id === before.id && row.imported));
+  // On that screen the keys are for a landmark as soon as there is one.
+  const writing = Boolean(document.activeElement?.matches(FIELD)) || (busy && screen === "landmarks");
+  try {
+    if (others) {
+      // What is being written goes into the old set, and the new one begins without a hand in it.
+      putIn();
+      screens[screen].leave?.();
+      if (document.activeElement?.matches(FIELD)) document.activeElement.blur();
+      hands.ignore(busy);
+    }
+    if (brings) {
+      replace(true);
+      await settled();
+    }
+    await invoke("take_over");
+    // Another copy may have been put aside.
+    attend();
+    await look();
+    await arriving;
+  } finally {
+    replace(false);
+    if (others) hands.hear(state.set !== before, writing && !closing.going());
+  }
 }
 
 const firstFull = (rows) => rows.find((row) => row.specimens)?.id;
-/** The first set of the last import. */
+/** The first of the imported sets. */
 let brought;
 /** Chooses it when there is another one. */
 async function arrive() {
@@ -172,7 +287,7 @@ async function arrive() {
   prunePictures();
   pruneHistory();
   // A copy from the last time must not interrupt anybody. Imported sets come first in the tree.
-  const wanted = first !== undefined && (sets.report || !busy);
+  const wanted = first !== undefined && (sets.asked || !busy);
   if (wanted || !known(state.set)) await enter(firstFull(sets.sets));
 }
 
@@ -180,6 +295,12 @@ try {
   // Text on a canvas and the widths of names do not wait for their fonts.
   const fonts = Object.values(FONT).map((font) => document.fonts.load(font, "가A"));
   await Promise.all([look(), ...fonts]);
+  // Nobody has written anything yet.
+  if (sets.opening?.ended) {
+    await invoke("take_over");
+    await look();
+  }
+  closing.start({ putIn });
   library.start(() => show("landmarks"));
   landmarks.start();
   space.start();

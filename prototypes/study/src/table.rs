@@ -1,11 +1,12 @@
 //! The table of a set: what is written in its cells, every change to them and to the variables,
 //! and taking changes back.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use crate::Set;
-use crate::set::{Variable, is_taxon};
+use crate::set::{Variable, is_taxon, next_id};
 
 /// A column that can be written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -26,8 +27,12 @@ pub struct Cell {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     /// Of two texts for one cell the last one counts. An empty one takes a value away, and a
-    /// specimen keeps its name.
+    /// specimen keeps its name. Of a note the user has seen one line, and the line breaks stay
+    /// wherever the words around them do.
     Write(Vec<Cell>),
+    /// The same with texts from the clipboard, see [`Change::paste`]. Each of them takes the place
+    /// of the whole text that was there, so a note comes with its own line breaks.
+    Paste(Vec<Cell>),
     /// A new variable after the others, without values.
     Add(String),
     Rename {
@@ -80,7 +85,19 @@ enum Step {
     Remove(usize),
 }
 
-/// The changes of all sets in the order in which they were made.
+/// What a change has written, for the keeper of the copy. Variables go by their keys.
+#[derive(Debug, Default)]
+pub(crate) struct Edit {
+    /// All of them with their names in their order, if any of that is different now.
+    pub variables: Option<Vec<(u64, String)>>,
+    /// Specimen, variable and the text that is there now.
+    pub values: Vec<(usize, u64, String)>,
+    /// Names and notes.
+    pub words: Vec<Cell>,
+}
+
+/// The changes of all sets in the order in which they were made. What changes in a copy on the
+/// shelf is also written into it, beside the window: see [`Set::saving`].
 #[derive(Debug, Default)]
 pub struct Ledger {
     past: Vec<(u64, Step)>,
@@ -94,10 +111,12 @@ impl Ledger {
     /// Makes a change. `None` if everything was like that already. An error is for the user, and
     /// then nothing has changed.
     pub fn change(&mut self, set: &mut Set, change: Change) -> Result<Option<Done>, String> {
+        set.writable()?;
         let Some(step) = set.step(change)? else {
             return Ok(None);
         };
         let (back, done) = set.take(step);
+        set.keep_table(|set| set.edit(&back));
         self.undone.clear();
         self.past.push((set.id, back));
         if self.past.len() > KEPT {
@@ -113,17 +132,22 @@ impl Ledger {
     }
 
     /// Takes the last change back, or does the last one that was taken back `again`. `set` is the
-    /// one that [`Ledger::next`] names; with another one nothing happens.
-    pub fn back(&mut self, set: &mut Set, again: bool) -> Option<Done> {
+    /// one that [`Ledger::next`] names; with another one nothing happens. An error is as for
+    /// [`Ledger::change`].
+    pub fn back(&mut self, set: &mut Set, again: bool) -> Result<Option<Done>, String> {
+        set.writable()?;
         let (from, to) = if again {
             (&mut self.undone, &mut self.past)
         } else {
             (&mut self.past, &mut self.undone)
         };
-        let (id, step) = from.pop_if(|s| s.0 == set.id)?;
+        let Some((id, step)) = from.pop_if(|s| s.0 == set.id) else {
+            return Ok(None);
+        };
         let (back, done) = set.take(step);
+        set.keep_table(|set| set.edit(&back));
         to.push((id, back));
-        Some(done)
+        Ok(Some(done))
     }
 
     /// Forgets the changes of all sets but those that are `known`.
@@ -141,13 +165,7 @@ impl Change {
 
     /// Writes the same into cells.
     pub fn fill(text: &str, entries: &[usize], fields: &[Field]) -> Self {
-        let cell = |entry: &usize, field: &Field| Cell {
-            entry: *entry,
-            field: *field,
-            text: text.to_owned(),
-        };
-        let row = |e| fields.iter().map(move |f| cell(e, f));
-        Self::Write(entries.iter().flat_map(row).collect())
+        Self::Write(filled(text, entries, fields))
     }
 
     /// Writes what a spreadsheet has put on the clipboard. `entries` and `fields` are the rows and
@@ -166,7 +184,7 @@ impl Change {
         {
             let entries = &entries[..chosen[0].clamp(1, entries.len().max(1)).min(entries.len())];
             let fields = &fields[..chosen[1].clamp(1, fields.len().max(1)).min(fields.len())];
-            return (Self::fill(only, entries, fields), 0);
+            return (Self::Paste(filled(only, entries, fields)), 0);
         }
         let all: usize = rows.iter().map(Vec::len).sum();
         let mut cells = Vec::new();
@@ -178,8 +196,18 @@ impl Change {
             }));
         }
         let lost = all - cells.len();
-        (Self::Write(cells), lost)
+        (Self::Paste(cells), lost)
     }
+}
+
+fn filled(text: &str, entries: &[usize], fields: &[Field]) -> Vec<Cell> {
+    let cell = |entry: &usize, field: &Field| Cell {
+        entry: *entry,
+        field: *field,
+        text: text.to_owned(),
+    };
+    let row = |e| fields.iter().map(move |f| cell(e, f));
+    entries.iter().flat_map(row).collect()
 }
 
 impl Set {
@@ -195,6 +223,16 @@ impl Set {
                 let value = e.values.get(v).copied().flatten();
                 value.map_or("", |i| &self.variables[v].values[i])
             }
+        }
+    }
+
+    /// The same as the windows show it, and as they open it to be changed: in one line.
+    pub fn line(&self, entry: usize, field: Field) -> Cow<'_, str> {
+        let text = self.text(entry, field);
+        if text.contains(['\t', '\n', '\r']) || text.trim() != text {
+            Cow::Owned(clean(text))
+        } else {
+            Cow::Borrowed(text)
         }
     }
 
@@ -242,7 +280,8 @@ impl Set {
             known.then_some(()).ok_or("이 변수는 이제 없습니다.")
         };
         Ok(match change {
-            Change::Write(cells) => return self.written(cells),
+            Change::Write(cells) => return self.written(cells, noted),
+            Change::Paste(cells) => return self.written(cells, pasted),
             Change::Add(name) => {
                 let name = self.free_name(&name, None)?;
                 let column = Column {
@@ -250,6 +289,7 @@ impl Set {
                         taxon: is_taxon(&name),
                         name,
                         values: Vec::new(),
+                        key: next_id(),
                     },
                     own: vec![None; self.entries.len()],
                 };
@@ -285,7 +325,12 @@ impl Set {
         Ok(name)
     }
 
-    fn written(&self, cells: Vec<Cell>) -> Result<Option<Step>, String> {
+    /// `note` makes the new one from the old one and what was written.
+    fn written(
+        &self,
+        cells: Vec<Cell>,
+        note: fn(&str, &str) -> String,
+    ) -> Result<Option<Step>, String> {
         let known = |c: &Cell| {
             let field = !matches!(c.field, Field::Value(v) if v >= self.variables.len());
             field && c.entry < self.entries.len()
@@ -297,7 +342,12 @@ impl Set {
         let mut nameless = false;
         let mut texts: HashMap<(usize, Field), String> = HashMap::new();
         for cell in cells {
-            let text = clean(&cell.text);
+            let old = self.text(cell.entry, cell.field);
+            // What an import brought may hold more than one line: that is not a change.
+            let text = match cell.field {
+                Field::Note => note(old, &cell.text),
+                _ => clean(&cell.text),
+            };
             if cell.field == Field::Name && text.is_empty() {
                 nameless = true;
                 continue;
@@ -308,9 +358,10 @@ impl Set {
         let mut words = Vec::new();
         let mut values: HashMap<usize, HashMap<usize, String>> = HashMap::new();
         for ((entry, field), text) in texts {
+            let old = self.text(entry, field);
             match field {
-                // What an import brought may hold more than one line: that is not a change.
-                _ if text == clean(self.text(entry, field)) => {}
+                _ if text == old => {}
+                Field::Name | Field::Value(_) if text == clean(old) => {}
                 Field::Value(v) => drop(values.entry(v).or_default().insert(entry, text)),
                 Field::Name | Field::Note => words.push(Cell { entry, field, text }),
             }
@@ -422,6 +473,41 @@ impl Set {
         (back, done)
     }
 
+    /// What a step has written, going by the one that takes it back.
+    fn edit(&self, back: &Step) -> Edit {
+        let mut edit = Edit::default();
+        let mut write = |variable: usize, old: &dyn Fn(usize) -> String| {
+            for entry in 0..self.entries.len() {
+                // By the texts: a new value takes the index of one that nobody has any more.
+                let text = self.text(entry, Field::Value(variable));
+                if text != old(entry) {
+                    let key = self.variables[variable].key;
+                    edit.values.push((entry, key, text.to_owned()));
+                }
+            }
+        };
+        match back {
+            Step::Put { columns, words, .. } => {
+                for (v, column) in columns {
+                    write(*v, &|entry| column.text(entry).to_owned());
+                }
+                edit.words = (words.iter())
+                    .map(|w| Cell {
+                        text: self.text(w.entry, w.field).to_owned(),
+                        ..w.clone()
+                    })
+                    .collect();
+                return edit;
+            }
+            // It has just come, or come back with its values.
+            Step::Remove(at) => write(*at, &|_| String::new()),
+            Step::Insert(..) | Step::Rename(..) | Step::Move(..) => {}
+        }
+        let all = self.variables.iter().map(|v| (v.key, v.name.clone()));
+        edit.variables = Some(all.collect());
+        edit
+    }
+
     fn put(&mut self, variable: usize, column: Column) {
         self.variables[variable] = column.variable;
         for (e, value) in self.entries.iter_mut().zip(column.own) {
@@ -431,6 +517,11 @@ impl Set {
 }
 
 impl Column {
+    fn text(&self, entry: usize) -> &str {
+        let value = self.own.get(entry).copied().flatten();
+        value.map_or("", |i| &self.variable.values[i])
+    }
+
     /// With other texts for some specimens. The other values keep their places, and with them
     /// their marks and colours: a new one takes the place of one that nobody has any more, or
     /// comes last.
@@ -483,26 +574,193 @@ fn clean(text: &str) -> String {
         .join(" ")
 }
 
+/// The note that takes the place of an old one when `new` is pasted over it: that text as it is,
+/// unless the user would see no difference and the new one has no lines of its own.
+fn pasted(old: &str, new: &str) -> String {
+    let unix = |text: &str| text.replace("\r\n", "\n");
+    let same = if new.contains(['\t', '\n', '\r']) {
+        unix(new) == unix(old)
+    } else {
+        clean(new) == clean(old)
+    };
+    if same { old } else { new }.to_owned()
+}
+
+/// The note that takes the place of an old one when the user has changed it to `new`. The old one
+/// is shown in one line, so its line breaks stay wherever one of the words beside them is the same,
+/// or both are but for corrections. If the new one has some, the user has seen them.
+fn noted(old: &str, new: &str) -> String {
+    if new.contains(['\n', '\r']) {
+        return pasted(old, new);
+    }
+    let new = clean(new);
+    if new == clean(old) {
+        return old.to_owned();
+    }
+    let ((was, breaks), (now, mut gaps)) = (words(old.trim()), words(&new));
+    let places = places(&was, &now);
+    let lines = |gap: &str| gap.contains(['\t', '\n', '\r']);
+    for (i, own) in breaks.into_iter().enumerate().filter(|(_, own)| lines(own)) {
+        let behind = places[i];
+        let before = places[i + 1].and_then(|place| place.checked_sub(1));
+        let same = |i: usize| places[i].is_some_and(|place| was[i] == now[place]);
+        let place = if same(i) || behind == before {
+            behind
+        } else {
+            before.filter(|_| same(i + 1))
+        };
+        if let Some(gap) = place.and_then(|place| gaps.get_mut(place))
+            && !lines(gap)
+        {
+            *gap = own;
+        }
+    }
+    // The room around the whole note is not shown either.
+    let front = old.len() - old.trim_start().len();
+    let front = if was.first() == now.first() { front } else { 0 };
+    let back = if was.last() == now.last() {
+        old.trim_end().len()
+    } else {
+        old.len()
+    };
+    let gaps = gaps.into_iter().chain([""]);
+    let text = now.iter().zip(gaps).flat_map(|(word, gap)| [word, gap]);
+    format!(
+        "{}{}{}",
+        &old[..front],
+        text.collect::<String>(),
+        &old[back..]
+    )
+}
+
+/// Where each word of a text is in another one that was made of it.
+fn places(was: &[&str], now: &[&str]) -> Vec<Option<usize>> {
+    let front = was.iter().zip(now).take_while(|(a, b)| a == b).count();
+    let back = was[front..].iter().rev().zip(now[front..].iter().rev());
+    let back = back.take_while(|(a, b)| a == b).count();
+    let [ends, after] = [was.len(), now.len()].map(|all| all - back);
+    let between = same_words(&was[front..ends], &now[front..after]);
+    let between = between.into_iter().map(|place| Some(front + place?));
+    let front = (0..front).map(Some);
+    front
+        .chain(between)
+        .chain((after..now.len()).map(Some))
+        .collect()
+}
+
+/// The same between the first and the last difference: the most that can have stayed in its order.
+/// Nothing is the same if most words are new and some of the old ones went, or if there are too
+/// many to find out.
+fn same_words(was: &[&str], now: &[&str]) -> Vec<Option<usize>> {
+    if was.len() == now.len() && was.iter().zip(now).all(|(a, b)| alike(a, b) > 0) {
+        return (0..now.len()).map(Some).collect();
+    }
+    let mut out = vec![None; was.len()];
+    let width = now.len() + 1;
+    if (was.len() + 1) * width > 1_000_000 {
+        return out;
+    }
+    // What the words from two places on have in common.
+    let mut common = vec![0; (was.len() + 1) * width];
+    for (i, a) in was.iter().enumerate().rev() {
+        for (j, b) in now.iter().enumerate().rev() {
+            let at = i * width + j;
+            let other = common[at + 1].max(common[at + width]);
+            common[at] = match alike(a, b) {
+                0 => other,
+                some => other.max(some + common[at + width + 1]),
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < was.len() && j < now.len() {
+        let at = i * width + j;
+        let some = alike(was[i], now[j]);
+        if some > 0 && common[at] == some + common[at + width + 1] {
+            out[i] = Some(j);
+            (i, j) = (i + 1, j + 1);
+        } else if common[at] == common[at + width] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    let stayed = out.iter().flatten().count();
+    if stayed * 2 < now.len() && stayed < was.len() {
+        return vec![None; was.len()];
+    }
+    // As many others between two of them are those that were there, written differently.
+    let mut next = (0, 0);
+    for i in 0..=was.len() {
+        let place = out.get(i).copied().unwrap_or(Some(now.len()));
+        let Some(j) = place else { continue };
+        if i - next.0 == j - next.1 {
+            for (place, j) in out[next.0..i].iter_mut().zip(next.1..) {
+                *place = Some(j);
+            }
+        }
+        next = (i + 1, j + 1);
+    }
+    out
+}
+
+/// The words of a text, and what is between them. It may begin or end with an empty one.
+fn words(text: &str) -> (Vec<&str>, Vec<&str>) {
+    let (mut words, mut gaps) = (Vec::new(), Vec::new());
+    let mut rest = text;
+    loop {
+        let (word, more) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+        words.push(word);
+        if more.is_empty() {
+            return (words, gaps);
+        }
+        let end = more.find(|c: char| !c.is_whitespace());
+        let (gap, more) = more.split_at(end.unwrap_or(more.len()));
+        gaps.push(gap);
+        rest = more;
+    }
+}
+
+/// 3 for the same word, 2 for one with a correction, which leaves at least half of it at its
+/// beginning and at its end, and 0 for another.
+fn alike(a: &str, b: &str) -> u32 {
+    if a == b {
+        return 3;
+    }
+    let [m, n] = [a, b].map(|word| word.chars().count());
+    let (long, short) = (m.max(n), m.min(n));
+    if short * 2 < long {
+        return 0;
+    }
+    let front = a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count();
+    let back = a.chars().rev().zip(b.chars().rev()).take(short - front);
+    let back = back.take_while(|(a, b)| a == b).count();
+    if (front + back) * 2 >= long { 2 } else { 0 }
+}
+
 /// The cells of a text from a spreadsheet. One in quotation marks can hold tabs and lines.
 fn rows(text: &str) -> Vec<Vec<String>> {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut rest = text.strip_suffix('\n').unwrap_or(&text);
+    let ends = ["\r\n", "\n", "\r"];
+    let mut rest = (ends.iter())
+        .find_map(|end| text.strip_suffix(end))
+        .unwrap_or(text);
     let mut out = vec![Vec::new()];
     loop {
         let (cell, after) = quoted(rest).unwrap_or_else(|| {
-            let end = rest.find(['\t', '\n']).unwrap_or(rest.len());
+            let end = rest.find(['\t', '\n', '\r']).unwrap_or(rest.len());
             (rest[..end].to_owned(), &rest[end..])
         });
         if let Some(row) = out.last_mut() {
             row.push(cell);
         }
-        let mut after = after.chars();
-        match after.next() {
-            Some('\n') => out.push(Vec::new()),
-            Some(_) => {}
-            None => return out,
+        let next = after.strip_prefix("\r\n").or(after.get(1..));
+        let Some(next) = next else {
+            return out;
+        };
+        if !after.starts_with('\t') {
+            out.push(Vec::new());
         }
-        rest = after.as_str();
+        rest = next;
     }
 }
 
@@ -519,7 +777,9 @@ fn quoted(text: &str) -> Option<(String, &str)> {
                 cell.push('"');
                 rest = more;
             }
-            None if rest.is_empty() || rest.starts_with(['\t', '\n']) => return Some((cell, rest)),
+            None if rest.is_empty() || rest.starts_with(['\t', '\n', '\r']) => {
+                return Some((cell, rest));
+            }
             None => return None,
         }
     }
@@ -605,12 +865,12 @@ mod tests {
 
         for expected in ["female", "f", "f"] {
             assert_eq!(ledger.next(false), Some(set.id));
-            ledger.back(&mut set, false).unwrap();
+            ledger.back(&mut set, false).unwrap().unwrap();
             assert_eq!(set.text(0, SEX), expected);
         }
         assert_eq!(set.variables[0].values, ["f", "m", "x"]);
         assert_eq!(column(&set, 0), ["f", "f", "f", "m", "m", "x"]);
-        assert_eq!(ledger.back(&mut set, false), None);
+        assert_eq!(ledger.back(&mut set, false).unwrap(), None);
     }
 
     #[test]
@@ -688,11 +948,11 @@ mod tests {
         );
         assert_eq!(column(&set, 1), ["f", "m", "", "f"]);
 
-        let back = ledger.back(&mut set, false).unwrap();
+        let back = ledger.back(&mut set, false).unwrap().unwrap();
         assert_eq!(back.places, [Some(1), Some(2)]);
         assert_eq!(back.field, Some(Field::Value(0)));
         assert_eq!(column(&set, 0), ["", "", "", "alata"]);
-        let back = ledger.back(&mut set, false).unwrap();
+        let back = ledger.back(&mut set, false).unwrap().unwrap();
         assert_eq!(back.places, [Some(1), Some(2), Some(0)]);
         assert_eq!(column(&set, 0), ["f", "m", "", "f"]);
     }
@@ -717,10 +977,134 @@ mod tests {
             .unwrap();
         assert_eq!(set.copied(&[0, 1], &all), "a\t\t\nb\t\t");
         ledger.change(&mut set, write(0, Field::Name, "z")).unwrap();
-        ledger.back(&mut set, false).unwrap();
-        ledger.back(&mut set, false).unwrap();
+        ledger.back(&mut set, false).unwrap().unwrap();
+        ledger.back(&mut set, false).unwrap().unwrap();
         assert_eq!(set.copied(&[0], &all), "a\tf\t");
         assert_eq!(set.entries[1].note, "first line\r\n second");
+    }
+
+    /// The user sees a note in one line and changes something in it.
+    #[test]
+    fn what_a_cell_shows_is_no_change_of_it() {
+        for note in [
+            "",
+            "one line",
+            " left\r\n\r\n\tright \n",
+            "a\nb\tc",
+            "\n \n",
+        ] {
+            let mut set = set(&["f"]);
+            set.entries[0].note = note.to_owned();
+            let line = set.line(0, Field::Note).into_owned();
+            assert_eq!(line, clean(note));
+            assert!(!line.contains(['\t', '\n', '\r']), "{line:?}");
+            let done = Ledger::default().change(&mut set, write(0, Field::Note, &line));
+            assert_eq!(done, Ok(None));
+            assert_eq!(set.text(0, Field::Note), note);
+        }
+    }
+
+    #[test]
+    fn a_note_keeps_the_lines_that_nobody_has_touched() {
+        let old = " first line\r\nsecnd line\n\n  third ";
+        for (new, expected) in [
+            // A letter in the second line.
+            (
+                "first line second line third",
+                " first line\r\nsecond line\n\n  third ",
+            ),
+            (
+                "First line secnd line third",
+                "First line\r\nsecnd line\n\n  third ",
+            ),
+            (
+                "first line secnd line third, more",
+                " first line\r\nsecnd line\n\n  third, more",
+            ),
+            // Two lines become one, and a line goes.
+            (
+                "first linesecnd line third",
+                " first linesecnd line\n\n  third ",
+            ),
+            ("first line third", " first line\r\nthird "),
+            ("secnd line third", "secnd line\n\n  third "),
+            ("first line", " first line"),
+            ("", ""),
+            ("other", "other"),
+            ("  other\tnote ", "other note"),
+            // With lines of its own.
+            ("first line\nthird", "first line\nthird"),
+            // The same in the lines of another system.
+            (" first line\nsecnd line\n\n  third ", old),
+            ("first line secnd line third", old),
+        ] {
+            assert_eq!(noted(old, new), expected, "{new:?}");
+        }
+        assert_eq!(noted("a b", "a\nb"), "a\nb");
+        assert_eq!(noted("a\nb\nc", "a b\nc"), "a b\nc");
+        assert_eq!(noted("aaa", "aa"), "aa");
+        assert_eq!(noted("aa", "aaaa"), "aaaa");
+
+        // Whatever is written, the user sees it afterwards, except for how wide a gap is.
+        let mut random = crate::set::tests::random(5);
+        let mut text = |parts: &[&str]| {
+            let n = random(9);
+            (0..n)
+                .map(|_| parts[random(parts.len())])
+                .collect::<String>()
+        };
+        let words = |text: &str| -> Vec<String> {
+            clean(text).split_whitespace().map(str::to_owned).collect()
+        };
+        for _ in 0..5000 {
+            let old = text(&["a", "b", "가", " ", "\n", "\r\n", "\t", "  ", "\u{a0}"]);
+            let new = text(&["a", "b", "가", " ", "\n", "  "]);
+            let now = noted(&old, &new);
+            assert_eq!(words(&now), words(&new), "{old:?} and {new:?}");
+        }
+    }
+
+    #[test]
+    fn a_pasted_note_keeps_its_lines() {
+        let mut set = set(&["f", "m"]);
+        let mut ledger = Ledger::default();
+        set.entries[0].note = "a\r\n\"b\"\r\nc".into();
+        let all = [Field::Name, Field::Note];
+        let text = set.copied(&[0], &all);
+        ledger.change(&mut set, Change::clear(&[0], &all)).unwrap();
+        assert_eq!(set.text(0, Field::Note), "");
+        let (change, _) = Change::paste(&format!("{text}\r\n"), &[0, 1], &all, [1, 1]);
+        ledger.change(&mut set, change).unwrap();
+        assert_eq!(set.text(0, Field::Note), "a\r\n\"b\"\r\nc");
+        // Other cells have only one line.
+        let (change, _) = Change::paste("\"a\nb\"\t\"c\nd\"", &[1], &[Field::Name, SEX], [1, 1]);
+        ledger.change(&mut set, change).unwrap();
+        assert_eq!((set.text(1, Field::Name), set.text(1, SEX)), ("a b", "c d"));
+        ledger.back(&mut set, false).unwrap().unwrap();
+        ledger.back(&mut set, false).unwrap().unwrap();
+        ledger.back(&mut set, false).unwrap().unwrap();
+        assert_eq!(set.text(0, Field::Note), "a\r\n\"b\"\r\nc");
+    }
+
+    /// The index of a value may stay the same although the value does not.
+    #[test]
+    fn what_was_written_goes_by_the_texts() {
+        let mut set = set(&["f", "m", "m"]);
+        let step = set.step(write(0, SEX, "x")).unwrap().unwrap();
+        let before = set.entries[0].values.clone();
+        let (back, _) = set.take(step);
+        assert_eq!(set.entries[0].values, before);
+        let edit = set.edit(&back);
+        let key = set.variables[0].key;
+        assert_eq!(edit.values, [(0, key, "x".to_owned())]);
+        assert!(edit.variables.is_none() && edit.words.is_empty());
+
+        let (back, _) = set.take(Step::Remove(0));
+        assert_eq!(set.edit(&back).variables, Some(Vec::new()));
+        let (back, _) = set.take(back);
+        let edit = set.edit(&back);
+        assert_eq!(edit.variables, Some(vec![(key, "sex".to_owned())]));
+        assert_eq!(edit.values.len(), 3);
     }
 
     #[test]
@@ -728,7 +1112,7 @@ mod tests {
         let paste = |text: &str, chosen| {
             let fields = [Field::Name, SEX, Field::Note];
             let (change, lost) = Change::paste(text, &[2, 0, 1], &fields, chosen);
-            let Change::Write(cells) = change else {
+            let Change::Paste(cells) = change else {
                 unreachable!()
             };
             let cells = cells.into_iter().map(|c| (c.entry, c.field, c.text));
@@ -789,11 +1173,11 @@ mod tests {
         };
         for chosen in [[1, 1], [2, 1]] {
             let pasted = Change::paste(&copied(&[0, 1]), &[2, 3], &[SEX], chosen);
-            let expected = Change::Write(vec![cell(2, "f"), cell(3, "")]);
+            let expected = Change::Paste(vec![cell(2, "f"), cell(3, "")]);
             assert_eq!(pasted, (expected, 0));
         }
         let (pasted, _) = Change::paste(&copied(&[1]), &[2, 3], &[SEX], [2, 1]);
-        assert_eq!(pasted, Change::Write(vec![cell(2, ""), cell(3, "")]));
+        assert_eq!(pasted, Change::Paste(vec![cell(2, ""), cell(3, "")]));
     }
 
     #[test]
@@ -801,11 +1185,7 @@ mod tests {
         let mut sets = [set(&["f", "f", "m", "x", "", "y", "y"]), set(&["1", "2"])];
         let mut ledger = Ledger::default();
         let mut states = vec![sets.each_ref().map(seen)];
-        let mut state = 7_u32;
-        let mut random = |below: usize| {
-            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            (state >> 16) as usize % below
-        };
+        let mut random = crate::set::tests::random(7);
         let words = ["f", "m", "x", "y", "z", "w", "", " f"];
         while states.len() < 150 {
             let set = &mut sets[random(2)];
@@ -870,7 +1250,7 @@ mod tests {
                 for step in 1..states.len() {
                     let id = ledger.next(again).unwrap();
                     let set = sets.iter_mut().find(|s| s.id == id).unwrap();
-                    ledger.back(set, again).unwrap();
+                    ledger.back(set, again).unwrap().unwrap();
                     let expected = if again { step } else { states.len() - 1 - step };
                     assert!(sets.each_ref().map(seen) == states[expected]);
                 }
@@ -879,6 +1259,135 @@ mod tests {
         }
         ledger.retain(|id| id == sets[1].id);
         assert_eq!(ledger.next(false), Some(sets[1].id));
-        assert_eq!(ledger.back(&mut sets[0], false), None);
+        assert_eq!(ledger.back(&mut sets[0], false).unwrap(), None);
+    }
+
+    /// A text from the clipboard takes the place of the whole note.
+    #[test]
+    fn a_pasted_note_is_the_one_that_was_copied() {
+        let mut ledger = Ledger::default();
+        for (new, old) in [
+            ("a\nb c", "a b\nc"),
+            ("영월\n채집 2019", "영월 채집\n2019"),
+            ("A\nB\nC D", "A\nB C\nD"),
+            ("one two\nthree", "one\ntwo\nthree"),
+            ("one two three", "one\ntwo three four"),
+            ("one", "p\nq"),
+            ("a\tb", "a b"),
+            // Cut and put back.
+            ("a\tb", ""),
+            (" room \n", ""),
+            (" room ", ""),
+            ("첫 줄\r\n둘째 줄\r\n\r\n  끝", ""),
+        ] {
+            let mut set = set(&["f", "m"]);
+            set.entries[0].note = new.into();
+            set.entries[1].note = old.into();
+            let text = set.copied(&[0], &[Field::Note]);
+            let (change, _) = Change::paste(&text, &[1], &[Field::Note], [1, 1]);
+            ledger.change(&mut set, change).unwrap().unwrap();
+            assert_eq!(set.text(1, Field::Note), new, "over {old:?}");
+            ledger.back(&mut set, false).unwrap().unwrap();
+            assert_eq!(set.text(1, Field::Note), old);
+        }
+        // What nobody would see is no change: other ends of the lines, and lines that a program
+        // has made one of.
+        for (new, old) in [("a\nb", "a\r\nb"), ("a b", "a\r\nb"), ("a b ", "a b")] {
+            let mut set = set(&["f"]);
+            set.entries[0].note = old.into();
+            let text = format!("\"{new}\"");
+            let (change, _) = Change::paste(&text, &[0], &[Field::Note], [1, 1]);
+            assert_eq!(ledger.change(&mut set, change).unwrap(), None);
+            assert_eq!(set.text(0, Field::Note), old);
+        }
+    }
+
+    #[test]
+    fn a_note_can_be_changed_in_several_places() {
+        let old = "Locality: Yeongwol\nBed 3\nCollected 1998\r\n\r\nLeg. Kim";
+        for (new, expected) in [
+            (
+                "Locality: Yeongwoll Bed 3 Collected 1998 Leg. Kimm",
+                "Locality: Yeongwoll\nBed 3\nCollected 1998\r\n\r\nLeg. Kimm",
+            ),
+            // Also right beside the ends of lines, with words that come and go.
+            (
+                "Loc.: Yeongwol Bed 4 collected in 1999 Leg. Kim, Lee",
+                "Loc.: Yeongwol\nBed 4\ncollected in 1999\r\n\r\nLeg. Kim, Lee",
+            ),
+            (
+                "Site: Yeongwol 3 Collected 1998 Kim?",
+                "Site: Yeongwol\n3\nCollected 1998\r\n\r\nKim?",
+            ),
+            // Several lines go, and something comes into another one.
+            // Joined across the end of a line.
+            (
+                "Locality: Yeongwol Bed Collected 199Leg. Kimm",
+                "Locality: Yeongwol\nBed\nCollected 199Leg. Kimm",
+            ),
+            ("Yeongwol (Bed) 3 Kim", "Yeongwol\n(Bed) 3\nKim"),
+            // Something else altogether, with a word that was there as well.
+            ("One 3 two four five six.", "One 3 two four five six."),
+        ] {
+            assert_eq!(noted(old, new), expected, "{new:?}");
+        }
+        assert_eq!(noted("Yeongwol\nKim", "Yeongwoll Kimm"), "Yeongwoll\nKimm");
+        assert_eq!(noted("found\nhere", "other note"), "other note");
+        // The last word of a line goes, and the first one.
+        assert_eq!(noted("a b\nc d", "a c d"), "a\nc d");
+        assert_eq!(noted("a b\nc d", "a b d"), "a b\nd");
+        assert_eq!(noted("a b\nc d", "a b x d"), "a b\nx d");
+        assert_eq!(
+            noted("a b\nc", "x a many words b c, too"),
+            "x a many words b\nc, too"
+        );
+
+        // Whatever words are written differently, the lines stay.
+        let mut random = crate::set::tests::random(3);
+        for _ in 0..2000 {
+            let count = 2 + random(12);
+            let (mut old, mut new, mut expected) = (String::new(), String::new(), String::new());
+            for i in 0..count {
+                let gap = ["", " ", "\n", "\r\n", "\n\n "][if i == 0 { 0 } else { 1 + random(4) }];
+                let word = format!("word{i}");
+                let now = match random(3) {
+                    0 => format!("Word{i}"),
+                    1 => format!("word{i}x"),
+                    _ => word.clone(),
+                };
+                old += &format!("{gap}{word}");
+                expected += &format!("{gap}{now}");
+                new += &format!("{}{now}", if i == 0 { "" } else { " " });
+            }
+            assert_eq!(noted(&old, &new), expected, "{old:?} and {new:?}");
+        }
+        // One place is written differently, wherever it is: no line ends elsewhere because of that.
+        for _ in 0..20_000 {
+            let mut old = String::new();
+            for i in 0..4 + random(6) {
+                let gap = ["\n", " "][random(2)];
+                old += if i == 0 { "" } else { gap };
+                old += ["be", "lo", "x"][random(3)];
+                old += &i.to_string();
+                old += ["d", "cus", ""][random(3)];
+            }
+            let from = random(old.len());
+            let to = (from + random(5)).min(old.len());
+            let written = ["", "x", "Be", "9", "q r"][random(5)];
+            let expected = [&old[..from], written, &old[to..]].concat();
+            let new = expected.replace('\n', " ");
+            if new != clean(&new) || new.contains("  ") {
+                continue;
+            }
+            let now = noted(&old, &new);
+            assert_eq!(clean(&now), new);
+            let stays = |(a, b): (char, char)| a != '\n' || b == '\n';
+            let stay = expected.chars().zip(now.chars()).all(stays);
+            assert!(stay, "{old:?} and {new:?}: {now:?}");
+        }
+        // A book is not compared word by word, but it can be changed.
+        let long = "word\n".repeat(100_000);
+        let new = format!("x {} y", "word ".repeat(100_000).trim());
+        assert!(noted(&long, &new).starts_with("x word"));
     }
 }

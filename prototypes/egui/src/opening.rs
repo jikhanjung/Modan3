@@ -1,14 +1,17 @@
-//! Opening a Modan2 library: the file dialog, the import beside the window, and the part of the
-//! left panel that shows both.
+//! Opening a Modan2 library, or a copy that was put aside: the file dialog, the import beside the
+//! window, and the part of the left panel that shows both.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Duration;
 
-use eframe::egui::{Align, Context, Popup, Rect, ScrollArea, Stroke, Ui, pos2, vec2};
-use modan3_study::{Opening, Outcome, Progress, Report, Set, Shelf};
+use eframe::egui::{
+    Align, Context, Event, ImeEvent, Popup, Rect, Response, ScrollArea, Sense, Stroke, Ui, pos2,
+    vec2,
+};
+use modan3_study::{Kept, Opening, Outcome, Progress, Report, Set, Shelf, explanation};
 
-use crate::theme::{self, BODY, regular};
+use crate::theme::{self, BODY, regular, strong};
 use crate::widgets::{self, Kind, text};
 use crate::{App, PAD, note, note_height, start};
 
@@ -24,16 +27,44 @@ pub struct Import {
     /// The last copy was opened or replaced, or there is none.
     settled: bool,
     report: Option<Report>,
+    /// What there is to say instead of a report when the program starts.
+    newer: Option<&'static str>,
     problem: Option<String>,
+    /// Whether the list of the copies that were put aside was open in the last frame.
+    listing: bool,
 }
 
 struct Running {
     opening: Opening,
-    /// Whether a library is being copied, and not only the last copy opened again.
+    /// Whether a library is being copied, and not only a copy opened again.
     import: bool,
+    /// Whether the user has asked for it just now, and not only started the program.
+    wanted: bool,
     stopping: bool,
     /// How much of the bar is filled.
     share: f32,
+    /// When the user did something last since it began.
+    busy: Option<f64>,
+}
+
+/// So many seconds the user has to do nothing before other sets take the place of those he works
+/// with. Whoever types from a paper stops for a moment after each value.
+const QUIET: f64 = 2.0;
+
+/// Whether this is something that the user does with what is on the screen. Letting go of a key is
+/// the end of what may have opened the library.
+pub fn is_work(event: &Event) -> bool {
+    match event {
+        Event::PointerButton { .. }
+        | Event::Text(_)
+        | Event::Copy
+        | Event::Cut
+        | Event::Paste(_) => true,
+        // An empty one can come from the system by itself.
+        Event::Ime(ImeEvent::Commit(text) | ImeEvent::Preedit { text, .. }) => !text.is_empty(),
+        Event::Key { pressed, .. } => *pressed,
+        _ => false,
+    }
 }
 
 enum Answer {
@@ -48,6 +79,7 @@ pub type Arrived = (Vec<Set>, bool);
 
 impl Import {
     /// Opens the last copy, or imports a library that was given at the start.
+    /// `shelf` is where the copies are, `database` a library to be imported at once.
     pub fn new(ctx: &Context, shelf: Option<Shelf>, database: Option<PathBuf>) -> Self {
         let mut import = Self {
             shelf,
@@ -64,17 +96,65 @@ impl Import {
             }
             return;
         };
-        self.report = None;
-        self.problem = None;
         let import = database.is_some();
         self.settled |= !import;
         let ctx = ctx.clone();
+        let opening = Opening::start(shelf, database, move || ctx.request_repaint());
+        self.follow(opening, import, import);
+    }
+
+    /// Whether what is being opened only has to be taken over.
+    #[cfg(test)]
+    pub fn outcome_is_there(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.opening.ended())
+    }
+
+    /// As if the user had chosen this file.
+    #[cfg(test)]
+    pub fn import(&mut self, ctx: &Context, database: PathBuf) {
+        self.open(ctx, Some(database));
+    }
+
+    /// Opens one of the copies that were put aside.
+    fn again(&mut self, ctx: &Context, number: u32) {
+        if let Some(shelf) = self.shelf.clone() {
+            let ctx = ctx.clone();
+            let opening = Opening::again(shelf, number, move || ctx.request_repaint());
+            self.follow(opening, false, true);
+        }
+    }
+
+    fn follow(&mut self, opening: Opening, import: bool, wanted: bool) {
+        self.report = None;
+        self.newer = None;
+        self.problem = None;
         self.running = Some(Running {
-            opening: Opening::start(shelf, database, move || ctx.request_repaint()),
+            opening,
             import,
+            wanted,
             stopping: false,
             share: 0.0,
+            busy: None,
         });
+    }
+
+    /// The user does something in this frame.
+    pub fn disturb(&mut self, now: f64) {
+        if let Some(running) = &mut self.running {
+            running.busy = Some(now);
+        }
+    }
+
+    /// How many seconds the sets that have come wait before they take the place of others. `None`
+    /// if there are no such sets.
+    pub fn wait(&self, now: f64) -> Option<f64> {
+        let running = self.running.as_ref()?;
+        let left = |busy: f64| (busy + QUIET - now).max(0.0);
+        (running.opening.brings_sets() == Some(true)).then(|| running.busy.map_or(0.0, left))
+    }
+
+    pub fn shelf(&self) -> Option<&Shelf> {
+        self.shelf.as_ref()
     }
 
     pub fn running(&self) -> bool {
@@ -85,8 +165,8 @@ impl Import {
         self.problem.as_deref()
     }
 
-    /// Looks whether something has finished. Call once per frame.
-    pub fn collect(&mut self, ctx: &Context) -> Option<Arrived> {
+    /// Looks what was chosen in the file dialog. Call once per frame.
+    pub fn follow_dialog(&mut self, ctx: &Context) {
         let answer = self.dialog.as_ref().map(Receiver::try_recv);
         match answer {
             None | Some(Err(TryRecvError::Empty)) => {}
@@ -104,15 +184,24 @@ impl Import {
                 }
             }
         }
+    }
+
+    /// Looks whether something has finished. Call once per frame, and before that put everything
+    /// in that is being written if there are sets that take the place of others: whether those had
+    /// changes is told from now on.
+    pub fn collect(&mut self, ctx: &Context) -> Option<Arrived> {
         let running = self.running.as_ref()?;
         let outcome = running.opening.finished()?;
-        let import = running.import;
+        let wanted = running.wanted;
         self.running = None;
+        if !wanted {
+            self.newer = self.shelf.as_ref().and_then(Shelf::newer);
+        }
         match outcome {
             Outcome::Opened(sets, report) => {
                 self.report = report;
                 self.settled = true;
-                return Some((sets, import));
+                return Some((sets, wanted));
             }
             Outcome::Failed(why) => self.problem = Some(why),
             Outcome::Empty | Outcome::Stopped => {}
@@ -158,15 +247,29 @@ impl Import {
         self.dialog = Some(answer);
     }
 
+    /// Stops what is being opened. Its end comes with one of the next frames.
+    pub fn stop(&mut self) {
+        if let Some(running) = &mut self.running {
+            running.opening.stop();
+            running.stopping = true;
+        }
+    }
+
+    /// Whether nothing is being opened any more. What came of it does not count: the window is
+    /// about to close.
+    pub fn ended(&mut self) -> bool {
+        self.running
+            .take_if(|r| r.opening.finished().is_some())
+            .is_some()
+            || self.running.is_none()
+    }
+
     /// The window closes: an import that has a moment to stop removes what it has copied. What
     /// is left otherwise goes at one of the next starts.
     pub fn close(&mut self) {
-        let Some(running) = self.running.take().filter(|r| r.import) else {
-            return;
-        };
-        running.opening.stop();
-        for _ in 0..30 {
-            if running.opening.finished().is_some() {
+        self.stop();
+        for _ in 0..100 {
+            if self.ended() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -174,11 +277,16 @@ impl Import {
     }
 
     fn summary(&self) -> Vec<String> {
-        self.report.as_ref().map_or(Vec::new(), Report::sentences)
+        let newer = self.newer.map(str::to_owned);
+        let report = self.report.as_ref().map_or(Vec::new(), Report::sentences);
+        report.into_iter().chain(newer).collect()
+    }
+
+    fn kept(&self) -> Vec<Kept> {
+        self.shelf.as_ref().map_or(Vec::new(), Shelf::kept)
     }
 }
 
-const EXPLANATION: &str = "원본은 읽기만 하고, 여기서 고친 것은 저장하지 않습니다.";
 /// Between a paragraph and the next.
 const GAP: f32 = 8.0;
 
@@ -198,7 +306,19 @@ impl App {
         let link = if warnings > 0 { 20.0 + GAP } else { 0.0 };
         let problem = self.import.problem();
         let problem = problem.map_or(0.0, |w| height(w) + GAP);
-        PAD + summary + link + problem + widgets::CONTROL + GAP + height(EXPLANATION) + PAD
+        let kept = if self.import.kept().is_empty() {
+            0.0
+        } else {
+            20.0 + GAP
+        };
+        let explained = height(self.explained());
+        PAD + summary + link + problem + widgets::CONTROL + GAP + kept + explained + PAD
+    }
+
+    /// What becomes of a change in the library that is open.
+    fn explained(&self) -> &'static str {
+        let first = self.state.sets.first();
+        explanation(first.filter(|_| self.state.imported() > 0))
     }
 
     /// Below the tree: how to open a library, how far that is, and what came of it.
@@ -297,8 +417,89 @@ impl App {
             self.seen.insert("open".to_owned(), rect);
         }
         y += widgets::CONTROL + GAP;
-        note(ui, pos2(left, y), width, EXPLANATION, t.quiet);
+        let kept = self.import.kept();
+        if !kept.is_empty() {
+            let r = widgets::link(ui, pos2(left, y + 10.0), &Kept::all(kept.len()));
+            self.seen.insert("kept".to_owned(), r.rect);
+            if let Some(number) = self.kept_list(&r, &kept) {
+                self.import.again(ui.ctx(), number);
+                ui.ctx().request_repaint();
+            }
+            y += 20.0 + GAP;
+        }
+        note(ui, pos2(left, y), width, self.explained(), t.quiet);
     }
+
+    /// The copies that were put aside, in a list that opens at a link. Returns the number of the
+    /// one that is to be opened.
+    fn kept_list(&mut self, link: &Response, kept: &[Kept]) -> Option<u32> {
+        const WIDTH: f32 = 400.0;
+        // The next one that can be seen in part says that there are more.
+        const MOST: f32 = 8.5 * KEPT;
+        let mut chosen = None;
+        let fresh = !self.import.listing;
+        let long = kept.len() as f32 * KEPT > MOST;
+        let width = widgets::row_width(&link.ctx, WIDTH, long);
+        let list = Popup::menu(link)
+            .gap(8.0)
+            .width(WIDTH)
+            .close_behavior(eframe::egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(WIDTH);
+                let scroll = ScrollArea::vertical().auto_shrink([false, true]);
+                scroll.max_height(MOST).show(ui, |ui| {
+                    for (k, copy) in kept.iter().enumerate() {
+                        let r = ui.push_id(copy.number, |ui| kept_row(ui, copy, width));
+                        let r = r.inner;
+                        if r.gained_focus() {
+                            // With all of its row.
+                            ui.scroll_to_rect(r.rect.expand2(vec2(0.0, 12.0)), None);
+                        }
+                        self.seen.insert(format!("open kept {k}"), r.rect);
+                        if fresh && k == 0 {
+                            r.request_focus();
+                        }
+                        if r.clicked() {
+                            chosen = Some(copy.number);
+                        }
+                    }
+                });
+                if chosen.is_some() {
+                    ui.close();
+                }
+            });
+        self.import.listing = list.is_some();
+        chosen
+    }
+}
+
+/// How high a row of that list is.
+const KEPT: f32 = 52.0;
+
+/// What is in a copy that was put aside and when it was changed. Returns the button that opens it.
+fn kept_row(ui: &mut Ui, kept: &Kept, width: f32) -> Response {
+    let t = theme::of(ui.ctx());
+    let (row, _) = ui.allocate_exact_size(vec2(width, KEPT), Sense::hover());
+    let words = "열기";
+    let size = vec2(widgets::button_width(ui, words), 28.0);
+    let button = Rect::from_min_size(row.right_center() - vec2(size.x, 14.0), size);
+    let p = ui.painter();
+    let count = kept.size();
+    let wide = |words: &str, font| widgets::width(p, words, font);
+    let room = button.left() - 16.0 - row.left() - wide(&count, regular(BODY)) - 6.0;
+    let at = row.min + vec2(0.0, 16.0);
+    let (title, font) = (kept.title(), strong(BODY));
+    let whole = wide(title, font.clone()) <= room;
+    let r = widgets::text_within(p, at, Align::Min, room, title, font, t.text);
+    let at = pos2(r.right() + 6.0, at.y);
+    text(p, at, Align::Min, count, regular(BODY), t.text);
+    let at = row.min + vec2(0.0, 36.0);
+    text(p, at, Align::Min, kept.age(), regular(BODY), t.quiet);
+    if !whole {
+        let id = ui.scope_id().with("title");
+        ui.interact(r, id, Sense::hover()).on_hover_text(title);
+    }
+    widgets::button(ui, button, words, Kind::Raised)
 }
 
 #[cfg(test)]
@@ -316,7 +517,7 @@ mod tests {
         assert_eq!(seen("stop"), import == Some(true));
         let dialog = desk.app.import.dialog.is_some();
         assert_eq!(seen("open"), import.is_none() && !dialog);
-        assert!(import.is_some() || desk.says("원본은 읽기만"));
+        assert!(import.is_some() || desk.says(desk.app.explained()));
         desk.check_words();
     }
 
@@ -361,8 +562,7 @@ mod tests {
         let folder = Folder::new("stop");
         let mut desk = Desk::with(Screen::Library, Options::default());
         let before = desk.app.state.sets.len();
-        // Whether it can still be stopped depends on who is faster.
-        let mut stopped = 0;
+        // Whether it is stopped in time or too late depends on who is faster.
         for _ in 0..10 {
             let options = folder.options(&modan2_library());
             desk.app.import = Import::new(&Context::default(), options.shelf, options.database);
@@ -375,14 +575,9 @@ mod tests {
             assert_eq!(desk.app.import.problem(), None);
             assert_eq!(desk.app.state.sets.len(), before);
             assert!(!desk.says("가져왔습니다"));
-            if folder.file("shelf").join("library-1").exists() {
-                break;
-            }
-            stopped += 1;
             let left = std::fs::read_dir(folder.file("shelf"));
             assert_eq!(left.map_or(0, Iterator::count), 0);
         }
-        assert!(stopped > 0);
     }
 
     #[test]
@@ -397,7 +592,7 @@ mod tests {
         desk.wait_for_library();
         desk.app.import.open(&ctx, options.database);
         // The copy gets its name when it is finished.
-        let copy = folder.file("shelf").join("library-1");
+        let copy = folder.file("shelf").join("copy-1");
         for _ in 0..600 {
             if copy.exists() {
                 break;
@@ -413,6 +608,8 @@ mod tests {
         assert_eq!(ids(&desk), before);
         assert_eq!(desk.app.import.problem(), None);
         assert!(!desk.says("가져왔습니다"));
+        // It would be opened at the next start, and not what the user was looking at.
+        assert!(!copy.exists());
     }
 
     #[test]

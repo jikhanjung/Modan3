@@ -15,6 +15,17 @@ pub enum Screen {
     Space,
 }
 
+/// Where something can be changed. If it cannot be, the reason stands there too.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Place {
+    /// In the table, or among the facts of a specimen.
+    Cells,
+    /// In the list of the variables.
+    Variables,
+    /// On the screen for landmarks.
+    Landmarks,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tool {
     Select,
@@ -79,6 +90,8 @@ pub struct State {
     redo: Vec<Step>,
     /// The changes of the tables.
     ledger: Ledger,
+    /// Why what was tried last cannot be done, and where. It goes with the next press or key.
+    pub refused: Option<(Place, String)>,
 }
 
 /// What the screens ask about a specimen.
@@ -137,6 +150,7 @@ impl State {
             undo: Vec::new(),
             redo: Vec::new(),
             ledger: Ledger::default(),
+            refused: None,
         };
         state.set = state.first_with_specimens().unwrap_or(0);
         state.mark = state.first();
@@ -221,7 +235,53 @@ impl State {
         self.view().versions.values().sum()
     }
 
-    /// The chosen specimen, about to be changed.
+    /// Whether nothing in the chosen set can be changed, for what only looks different then.
+    pub fn fixed(&self) -> bool {
+        self.set().writable().is_err()
+    }
+
+    /// Everything that changes something in the chosen set asks here before it begins. If it must
+    /// not, the reason stands at that place.
+    pub fn allows(&mut self, place: Place) -> bool {
+        self.allows_in(self.set().id, place)
+    }
+
+    fn allows_in(&mut self, set: u64, place: Place) -> bool {
+        let set = self.sets.iter().find(|s| s.id == set);
+        let answer = set.map_or(Ok(()), Set::writable);
+        if let Err(why) = answer {
+            self.refused = Some((place, why.to_owned()));
+        }
+        answer.is_ok()
+    }
+
+    /// Why something could not be done there, as long as nothing else was pressed.
+    pub fn refused_at(&self, place: Place) -> Option<&str> {
+        let refused = self.refused.as_ref().filter(|r| r.0 == place);
+        refused.map(|r| r.1.as_str())
+    }
+
+    /// Lets the chosen specimen be saved as it is now. Call after every change of it.
+    fn keep(&mut self) {
+        let (item, entry) = (self.selected(), self.item());
+        let kept = (self.set()).keep_marks(item, &entry.landmarks, &entry.traces);
+        self.tell(kept);
+    }
+
+    /// The same for the numbers of semi-landmarks of the chosen set.
+    fn keep_semi(&mut self) {
+        let kept = self.set().keep_counts(&self.view().semi);
+        self.tell(kept);
+    }
+
+    fn tell(&mut self, kept: Result<(), String>) {
+        if let Err(why) = kept {
+            self.refused = Some((Place::Landmarks, why));
+        }
+    }
+
+    /// The chosen specimen, about to be changed. Ask [`State::allows`] before, and call
+    /// [`State::keep`] after it.
     fn work(&mut self) -> &mut Entry {
         let set = &mut self.sets[self.set];
         let view = self.views.entry(set.id).or_insert_with(|| View::new(set));
@@ -352,6 +412,9 @@ impl State {
             target = Some(marks.len());
         }
         let Some(target) = target else { return };
+        if !self.allows(Place::Landmarks) {
+            return;
+        }
         self.remember(None);
         let marks = &mut self.work().landmarks;
         if target == marks.len() {
@@ -359,20 +422,30 @@ impl State {
         }
         marks[target] = Mark::At(at);
         self.mark = self.item().next_open().or(Some(target));
+        self.keep();
     }
 
-    /// Call when the pointer takes hold of a landmark or a point of a curve.
-    pub fn grab(&mut self) {
-        self.remember(None);
+    /// Call when the pointer takes hold of a landmark or a point of a curve. `false` if it must
+    /// not move them.
+    pub fn grab(&mut self) -> bool {
+        let free = self.allows(Place::Landmarks);
+        if free {
+            self.remember(None);
+        }
+        free
     }
 
     /// Between [`State::grab`] and letting go.
     pub fn drag_mark(&mut self, mark: usize, to: [f64; 3]) {
         let from = self.item().landmarks.get(mark).and_then(|m| m.at());
         let at = self.within(from.unwrap_or_default(), to);
+        if !self.allows(Place::Landmarks) {
+            return;
+        }
         if let Some(m) = self.work().landmarks.get_mut(mark) {
             *m = Mark::At(at);
         }
+        self.keep();
     }
 
     pub fn drag_curve(&mut self, curve: usize, point: usize, to: [f64; 2]) {
@@ -381,7 +454,10 @@ impl State {
             return;
         };
         let [x, y, _] = self.within([x, y, 0.0], [to[0], to[1], 0.0]);
-        self.work().traces[curve][point] = [x, y];
+        if self.allows(Place::Landmarks) {
+            self.work().traces[curve][point] = [x, y];
+            self.keep();
+        }
     }
 
     /// A step with an arrow key.
@@ -391,7 +467,7 @@ impl State {
             return;
         };
         let to = self.within(at, [0, 1, 2].map(|k| at[k] + by[k]));
-        if to != at {
+        if to != at && self.allows(Place::Landmarks) {
             self.remember(Some(Run::Nudge(mark)));
             self.drag_mark(mark, to);
         }
@@ -403,18 +479,20 @@ impl State {
     }
 
     pub fn set_semi(&mut self, curve: usize, count: usize) {
-        if self.semi(curve) != count {
+        if self.semi(curve) != count && self.allows(Place::Landmarks) {
             self.remember(Some(Run::Semi(curve)));
             let view = self.views.get_mut(&self.sets[self.set].id);
             if let Some(semi) = view.and_then(|v| v.semi.get_mut(curve)) {
                 *semi = count;
             }
+            self.keep_semi();
         }
     }
 
     pub fn move_mark(&mut self, mark: usize, at: [f64; 3]) {
-        self.remember(None);
-        self.drag_mark(mark, at);
+        if self.grab() {
+            self.drag_mark(mark, at);
+        }
     }
 
     /// Takes a landmark away again. Where nobody has said which there are, the later ones move
@@ -425,6 +503,7 @@ impl State {
             .landmarks
             .get(mark)
             .is_none_or(|m| *m == Mark::Open)
+            || !self.allows(Place::Landmarks)
         {
             return;
         }
@@ -436,10 +515,11 @@ impl State {
             self.work().landmarks.remove(mark);
             self.mark = None;
         }
+        self.keep();
     }
 
     pub fn set_absent(&mut self, mark: usize, absent: bool) {
-        if mark < self.item().landmarks.len() {
+        if mark < self.item().landmarks.len() && self.allows(Place::Landmarks) {
             self.remember(None);
             self.work().landmarks[mark] = if absent { Mark::Absent } else { Mark::Open };
             self.mark = if absent {
@@ -447,6 +527,7 @@ impl State {
             } else {
                 Some(mark)
             };
+            self.keep();
         }
     }
 
@@ -459,14 +540,20 @@ impl State {
     }
 
     pub fn undo(&mut self) {
-        if let Some(step) = self.undo.pop() {
+        let set = self.undo.last().map(|s| s.set);
+        if set.is_some_and(|set| self.allows_in(set, Place::Landmarks))
+            && let Some(step) = self.undo.pop()
+        {
             let back = self.exchange(step);
             self.redo.push(back);
         }
     }
 
     pub fn redo(&mut self) {
-        if let Some(step) = self.redo.pop() {
+        let set = self.redo.last().map(|s| s.set);
+        if set.is_some_and(|set| self.allows_in(set, Place::Landmarks))
+            && let Some(step) = self.redo.pop()
+        {
             let back = self.exchange(step);
             self.undo.push(back);
         }
@@ -488,15 +575,16 @@ impl State {
         self.ledger.next(again).is_some()
     }
 
-    /// Takes the last change of a table back, or does it `again`, and goes to its set. The caller
-    /// has the same to do as after [`State::change`].
-    pub fn take_back(&mut self, again: bool) -> Option<Done> {
-        let id = self.ledger.next(again)?;
-        let set = self.sets.iter().position(|s| s.id == id)?;
+    /// Takes the last change of a table back, or does it `again`, and goes to its set. An error is
+    /// for the user. The caller has the same to do as after [`State::change`].
+    pub fn take_back(&mut self, again: bool) -> Result<Option<Done>, String> {
+        let id = self.ledger.next(again);
+        let set = id.and_then(|id| self.sets.iter().position(|s| s.id == id));
+        let Some(set) = set else { return Ok(None) };
         self.choose_set(set);
         let done = self.ledger.back(&mut self.sets[set], again)?;
-        self.words += 1;
-        Some(done)
+        self.words += u64::from(done.is_some());
+        Ok(done)
     }
 
     /// Goes to the specimen of a step, so that the user sees what changes.
@@ -519,6 +607,8 @@ impl State {
             self.mark = changed.or(self.item().next_open());
             self.curve = None;
         }
+        self.keep();
+        self.keep_semi();
         Step { work, semi, ..step }
     }
 

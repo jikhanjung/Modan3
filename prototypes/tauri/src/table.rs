@@ -2,7 +2,7 @@
 //! does is in prototypes/study.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use modan3_study::{Change, Done, Field, GROUPS, Set};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Api, GONE, Result, State};
 
 /// Everything that can be changed in a table, and what follows from it.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Table {
     pub(crate) variables: Vec<Variable>,
     /// The variable to begin with.
@@ -19,7 +19,7 @@ pub struct Table {
     pub(crate) words: Vec<[String; 2]>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct Variable {
     pub(crate) name: String,
     taxon: bool,
@@ -38,7 +38,7 @@ pub(crate) struct Variable {
 }
 
 /// Specimens that share a value.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct Group {
     pub(crate) name: String,
     pub(crate) sign: Option<usize>,
@@ -89,7 +89,7 @@ pub enum Edit {
 }
 
 /// What has become of a table.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Changed {
     /// Nothing if all was like that already.
     pub(crate) table: Option<Table>,
@@ -100,7 +100,7 @@ pub struct Changed {
 }
 
 /// See [`Done`].
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct Told {
     pub(crate) set: u64,
     pub(crate) entry: Option<usize>,
@@ -111,6 +111,13 @@ pub(crate) struct Told {
 
 /// Variables that the page sorts by, each with its set. Their groups are always told.
 pub type Kept = [(u64, usize)];
+
+/// The number of a page, and the number of a change that it asks for, which it counts up. A page
+/// that is loaded anew has another number.
+pub type Turn = (u64, u64);
+
+/// The last change that was asked for, and what came of it.
+pub(crate) type Answered = Option<(Turn, Result<Changed>)>;
 
 impl Table {
     pub(crate) fn of(set: &Set, kept: &[usize]) -> Self {
@@ -238,6 +245,28 @@ impl State {
 }
 
 impl Api {
+    /// Makes a change, one time for each `turn`. If its answer does not arrive Tauri sends the
+    /// request again (scripts/ipc-protocol.js), and a variable more would be removed, or a step
+    /// more taken back. That one gets the answer that was given before.
+    pub fn once(&self, turn: Turn, run: impl FnOnce() -> Result<Changed>) -> Result<Changed> {
+        // Held to the end: the second request may come before the first one is done.
+        let mut answered = (self.answered.lock()).unwrap_or_else(PoisonError::into_inner);
+        if let Some(((page, number), answer)) = &*answered
+            && *page == turn.0
+        {
+            if *number == turn.1 {
+                return answer.clone();
+            }
+            // The page waits for each answer, so nobody waits for this one any more.
+            if *number > turn.1 {
+                return Err("this change was asked for before the last one".into());
+            }
+        }
+        let answer = run();
+        *answered = Some((turn, answer.clone()));
+        answer
+    }
+
     /// Changes the table of a set. An error is for the user. The page asks for one change after
     /// the other, so they come in the order in which they were made.
     pub fn change(&self, set: u64, edit: Edit, kept: &Kept) -> Result<Changed> {
@@ -273,7 +302,7 @@ impl Api {
                 ..
             } = &mut *state;
             let set = one_of(imported, own, id)?;
-            let done = ledger.back(Arc::make_mut(set), again);
+            let done = ledger.back(Arc::make_mut(set), again)?;
             (set.clone(), done, state.history())
         };
         Ok(Changed::new(&set, done, 0, history, kept))

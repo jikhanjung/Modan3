@@ -1,12 +1,14 @@
 //! The window without a window: pointer and keyboard as events, and what they change.
 
+mod arriving;
 mod cells;
+mod saving;
 
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
     self, Event, ImeEvent, Key, Modifiers, MouseWheelUnit, OutputCommand, PointerButton, Pos2,
-    RawInput, Rect, Shape, TouchPhase, Vec2, vec2,
+    RawInput, Rect, Shape, TouchPhase, Vec2, ViewportCommand, ViewportEvent, ViewportId, vec2,
 };
 
 use glam::DVec3;
@@ -37,6 +39,11 @@ pub struct Desk {
     composing: bool,
     /// Whether pictures and models are made. That takes long, and few tests look at them.
     making: bool,
+    /// Whether the window hears in the next frame that it is to be closed, and whether it is.
+    closing: bool,
+    closed: bool,
+    /// What the window told the system in the last frame.
+    commands: Vec<ViewportCommand>,
 }
 
 impl Desk {
@@ -59,6 +66,9 @@ impl Desk {
             copied: None,
             composing: false,
             making: false,
+            closing: false,
+            closed: false,
+            commands: Vec::new(),
         };
         desk.frames(3);
         desk
@@ -75,15 +85,28 @@ impl Desk {
 
     fn frame(&mut self, events: Vec<Event>) {
         self.time += 0.05;
-        let input = RawInput {
+        let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
             focused: true,
             events,
             ..Default::default()
         };
+        let closing = std::mem::take(&mut self.closing);
+        if closing {
+            let window = input.viewports.entry(ViewportId::ROOT).or_default();
+            window.events.push(ViewportEvent::Close);
+        }
         let app = &mut self.app;
-        let mut out = self.ctx.run_ui(input, |ui| app.show(ui));
+        app.leave_out(&mut input);
+        let mut out = self.ctx.run_ui(input, |ui| {
+            app.follow_closing(ui.ctx());
+            app.show(ui);
+        });
+        let window = out.viewport_output.get(&ViewportId::ROOT);
+        self.commands = window.map_or(Vec::new(), |w| w.commands.clone());
+        self.closed |= closing && !self.commands.contains(&ViewportCommand::CancelClose);
+        self.closing = self.commands.contains(&ViewportCommand::Close);
         self.shapes = std::mem::take(&mut out.shapes);
         self.composing = out.platform_output.ime.is_some();
         for command in &out.platform_output.commands {
@@ -189,7 +212,8 @@ impl Desk {
         for _ in 0..600 {
             self.frames(1);
             if !self.app.import.running() {
-                // What it brought is drawn from the next frame on.
+                // What it brought is drawn from the next frame on, and heard a little later.
+                self.time += 1.0;
                 self.frames(2);
                 return;
             }
@@ -290,7 +314,14 @@ impl Folder {
 
 impl Drop for Folder {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        // Something may still be saved in there.
+        for _ in 0..100 {
+            let _ = std::fs::remove_dir_all(&self.0);
+            if !self.0.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }
 
@@ -1359,6 +1390,9 @@ fn a_library_is_chosen_unless_the_user_already_does_something() {
             copied: None,
             composing: false,
             making: true,
+            closing: false,
+            closed: false,
+            commands: Vec::new(),
         };
         if touched {
             desk.app.touched = true;

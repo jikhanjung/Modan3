@@ -11,6 +11,7 @@ mod library;
 mod models;
 mod opening;
 mod pictures;
+mod saving;
 mod scene;
 mod self_test;
 mod sketch;
@@ -34,7 +35,7 @@ use modan3_study::{Set, Shelf};
 
 use state::{Screen, State};
 use theme::{BODY, regular, strong};
-use widgets::{CONTROL, Icon, text, text_within};
+use widgets::{CONTROL, Icon, text};
 
 const SCREENS: [(Screen, &str); 3] = [
     (Screen::Library, "표본"),
@@ -71,6 +72,7 @@ fn main() -> ExitCode {
                 .with_min_inner_size([1100.0, 700.0]),
             renderer: eframe::Renderer::Wgpu,
             wgpu_options,
+            event_loop_builder: without_menu(),
             ..Default::default()
         };
         eframe::run_native(
@@ -97,6 +99,21 @@ fn main() -> ExitCode {
     });
     self_test::clean();
     code
+}
+
+/// The menu that macOS would get by itself ends the program with Cmd+Q, and nobody is asked about
+/// what is not saved. Without it the window hears that key.
+#[cfg(target_os = "macos")]
+fn without_menu() -> Option<eframe::EventLoopBuilderHook> {
+    use winit::platform::macos::EventLoopBuilderExtMacOS as _;
+    Some(Box::new(|events| {
+        events.with_default_menu(false);
+    }))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn without_menu() -> Option<eframe::EventLoopBuilderHook> {
+    None
 }
 
 /// The names of files need not be readable as text.
@@ -187,18 +204,34 @@ struct App {
     showing: u64,
     /// Whether the user has done anything yet.
     touched: bool,
-    /// Why the file given at the start could not be opened.
+    /// Why the file given at the start could not be opened, or what else there is to say.
     notice: Option<String>,
+    /// What the line below the top bar says.
+    line: Option<saving::Notice>,
+    /// Ctrl+S was pressed in this frame.
+    saving: bool,
+    closing: saving::Closing,
+    /// The user closes the window although not everything is saved.
+    given_up: bool,
     /// Whether a text field had the keyboard when the frame began: the key that ends the typing
     /// must not do anything else.
     typing: bool,
     keyboard: library::Keyboard,
+    /// When other sets have taken the place of those on the screen.
+    replaced: Option<f64>,
+    /// Buttons that went down too soon after that.
+    missed: Vec<egui::PointerButton>,
     /// Where parts of the last frame were drawn, for the self-test.
     seen: HashMap<String, Rect>,
     job: Option<self_test::Job>,
 }
 
 impl eframe::App for App {
+    /// Comes before every frame, and also while the window is hidden and gets none.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.follow_closing(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.show(ui);
         self.import.show_dialog(ui.ctx(), frame);
@@ -209,11 +242,12 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
-        self.import.close();
+        self.finish();
     }
 
-    /// Where the pointer happens to be must not change what is saved.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.leave_out(input);
+        // Where the pointer happens to be must not change what is saved.
         if let Some(job) = &mut self.job {
             input
                 .events
@@ -250,8 +284,14 @@ impl App {
             touched,
             state,
             notice: options.notice,
+            line: None,
+            saving: false,
+            closing: saving::Closing::Not,
+            given_up: false,
             typing: false,
             keyboard: library::Keyboard::default(),
+            replaced: None,
+            missed: Vec::new(),
             seen: HashMap::new(),
             job: options.job,
         }
@@ -260,10 +300,18 @@ impl App {
     fn show(&mut self, ui: &mut Ui) {
         let t = theme::of(ui.ctx());
         self.pictures.collect();
+        self.follow_notices(ui.ctx());
+        // What is typed is for the question, if there is one.
+        let asking = self.is_asking();
+        let answers = asking.then(|| ui.input_mut(|i| std::mem::take(&mut i.events)));
+        self.notice_the_user(ui.ctx());
         self.listen(ui.ctx());
         self.seen.clear();
         self.typing = widgets::typing(ui.ctx());
-        self.arrive(ui);
+        if (self.editor.draft.as_ref()).is_some_and(|d| d.is_left(ui)) {
+            // Before the press chooses something else.
+            self.settle_number();
+        }
         self.shortcuts(ui);
         self.follow_set();
         if self.state.screen != Screen::Library {
@@ -282,8 +330,9 @@ impl App {
         if !left {
             self.state.screen = next;
         }
-        if self.notice.is_some() {
-            let (line, below) = rest.split_top_bottom_at_y(rest.top() + 40.0);
+        if let Some(notice) = &self.line {
+            let height = notice.height(ui, rest.width());
+            let (line, below) = rest.split_top_bottom_at_y(rest.top() + height);
             widgets::pane(ui, line, "notice", |ui| self.show_notice(ui, line));
             rest = below;
         }
@@ -307,6 +356,12 @@ impl App {
         if self.state.screen != Screen::Landmarks {
             self.editor.refused = None;
         }
+        self.end_frame(ui);
+        self.arrive(ui.ctx());
+        if let Some(answers) = answers {
+            ui.input_mut(|i| i.events = answers);
+            self.question(ui);
+        }
         self.end_listening(ui.ctx());
         self.pictures.settle();
         if let Some(models) = &mut self.models {
@@ -314,22 +369,65 @@ impl App {
         }
     }
 
-    /// Takes over the sets of a library as soon as it is read.
-    fn arrive(&mut self, ui: &Ui) {
-        use egui::Event;
-        self.touched |= ui.input(|i| {
-            let done = |e: &Event| {
-                matches!(
-                    e,
-                    Event::PointerButton { .. } | Event::Key { .. } | Event::Text(_)
-                )
-            };
-            i.events.iter().any(done)
+    /// Finds out whether the user has begun to do something, and whether he goes on with it.
+    fn notice_the_user(&mut self, ctx: &egui::Context) {
+        use egui::{Event, Key};
+        let anew = |e: &Event| {
+            matches!(
+                e,
+                Event::PointerButton { pressed: true, .. }
+                    | Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+            )
+        };
+        let (now, work, anew) = ctx.input(|i| {
+            let work = i.events.iter().any(opening::is_work);
+            (i.time, work, i.events.iter().any(anew))
         });
-        let Some((sets, asked)) = self.import.collect(ui.ctx()) else {
+        if work {
+            self.touched = true;
+            self.import.disturb(now);
+        }
+        if anew {
+            self.keyboard.astray = false;
+        }
+    }
+
+    /// Takes over the sets of a library that was read, as soon as the user has his hands free. Call
+    /// when all is drawn: what was typed until now belongs to the sets that go.
+    fn arrive(&mut self, ctx: &egui::Context) {
+        if !matches!(self.closing, saving::Closing::Not) || self.keyboard.is_behind() {
+            return;
+        }
+        self.import.follow_dialog(ctx);
+        let (now, held) = ctx.input(|i| (i.time, i.pointer.any_down()));
+        let mut writing = false;
+        if let Some(wait) = self.import.wait(now) {
+            if held || wait > 0.0 {
+                // Letting go of the button calls for a frame as well.
+                ctx.request_repaint_after_secs(wait.max(0.1) as f32);
+                return;
+            }
+            // On that screen the keys are for a landmark as soon as there is one.
+            writing = self.typing
+                || self.library.cells.hand().is_some()
+                || self.touched && self.state.screen == Screen::Landmarks;
+            self.settle();
+            self.put_down();
+        }
+        let Some((sets, asked)) = self.import.collect(ctx) else {
             return;
         };
         self.state.import(sets, asked || !self.touched);
+        if self.state.set().id != self.showing {
+            self.replaced = Some(now);
+            self.keyboard.astray = writing;
+        }
+        self.follow_set();
+        ctx.request_repaint();
         let alive: HashSet<u64> = self.state.sets.iter().map(|s| s.id).collect();
         self.sketches.keep(&alive);
         self.looks.retain(|id, _| alive.contains(id));
@@ -337,6 +435,36 @@ impl App {
             models.keep(&alive);
         }
         self.pictures.keep(alive);
+    }
+
+    /// Takes out what the user has begun before he could see that other sets are there. It was
+    /// meant for those before.
+    fn leave_out(&mut self, input: &mut egui::RawInput) {
+        use egui::Event;
+        const MOMENT: f64 = 0.5;
+        let now = input.time.unwrap_or_default();
+        let soon = self.replaced.is_some_and(|then| now < then + MOMENT);
+        let missed = &mut self.missed;
+        let all = input.events.len();
+        input.events.retain(|event| match event {
+            Event::PointerButton {
+                button, pressed, ..
+            } => {
+                let known = missed.contains(button);
+                missed.retain(|b| b != button);
+                if soon && *pressed {
+                    missed.push(*button);
+                }
+                // Neither the press nor the end of one that was left out.
+                if *pressed { !soon } else { !known }
+            }
+            event => !(soon && opening::is_work(event)),
+        });
+        // He believes that he was heard, and what he types next would go somewhere else. When the
+        // program has just started there is nothing that he goes on with.
+        if soon && self.touched && input.events.len() < all {
+            self.keyboard.astray = true;
+        }
     }
 
     /// Every set is looked at in its own way: call when another one may have been chosen.
@@ -436,34 +564,16 @@ impl App {
                     let place = Rect::from_center_size(pos2(x, end.y), vec2(CONTROL, CONTROL));
                     self.seen.insert(name.to_owned(), place);
                 }
+                let before = end - vec2(56.0, 0.0);
+                if before.x - self.saving_room(ui) > rest.left() {
+                    self.show_saving(ui, before);
+                }
                 undo = widgets::undo_buttons(ui, end, can);
             }
             Screen::Landmarks => self.editor_bar(ui, rest),
             Screen::Space => self.space_bar(ui, rest),
         }
         undo
-    }
-
-    fn show_notice(&mut self, ui: &mut Ui, line: Rect) {
-        let t = theme::of(ui.ctx());
-        let Some(notice) = &self.notice else { return };
-        ui.painter().rect_filled(line, 0.0, t.side);
-        let at = line.left_center() + vec2(16.0, 0.0);
-        let width = line.width() - 72.0;
-        let r = text_within(
-            ui.painter(),
-            at,
-            Align::Min,
-            width,
-            notice,
-            regular(BODY),
-            t.alert,
-        );
-        self.seen.insert("notice".to_owned(), r);
-        let close = line.right_center() - vec2(24.0, 0.0);
-        if widgets::icon_button(ui, close, Icon::Close, "알림 닫기", true).clicked() {
-            self.notice = None;
-        }
     }
 }
 

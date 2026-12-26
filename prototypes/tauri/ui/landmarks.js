@@ -3,7 +3,8 @@
 
 import { $, $$, ask, boxes, choice, choose, code, current, digits, known, label, latest, make, meaning, more, placed, report, reveal, ring, setCounts, short, state, stepper, touch, untraced, written } from "./state.js";
 import { CANVAS, PAGE, canPlace, draw, fitAgain, flat, forget, frameAt, frames, hand, inFrame, inPlane, is3d, isClosed, isHidden, onPaint, onPicture, onScreen, percent, scaleBar, show, solid, target, under } from "./plate.js";
-import { back, remember } from "./history.js";
+import { back, next as nextSet, remember } from "./history.js";
+import { during, guard, refused } from "./saving.js";
 import { FONT, nameIn, putName, widthOf } from "./names.js";
 import { shortage } from "./library.js";
 import { multiply, transpose, turn } from "./surface.js";
@@ -20,6 +21,16 @@ const spotInHand = () =>
     ? { s: current(), curve: hand.curve, point: hand.point }
     : { s: current(), landmark: hand.landmark };
 const at = ({ s, landmark, curve, point }) => (landmark === undefined ? s.traces[curve][point] : s.landmarks[landmark]);
+
+/** Why something cannot be changed, at length and in short. The bar below the canvas says so. */
+let refusal = null;
+function tellWhy(...why) {
+  refusal = why.length ? why : null;
+  hintFor = footFor = "";
+  draw();
+}
+/** Whether nothing can be changed here. */
+const fixed = (set = state.set) => refused(set, tellWhy);
 
 /** Every way to move a point ends here. None is put beside a picture, but one that lies there
  *  already does not jump. */
@@ -56,13 +67,15 @@ function aimAt(aim) {
   const { spot, frame, kind, within } = aim;
   if (!spot.s.model) return put(spot, inPlane(frame, spot.s, at(spot), aim.at), kind, within);
   aimed = { turn: turnOf, ...aim };
-  slide(aimed);
+  during(slide(aimed));
 }
 const pick = (s, frame, [x, y]) => ask("pick", s.set, { specimen: s.index, ...frame.camera.ray(x - frame.x, y - frame.y) });
 
 function takeBack(again) {
   // What the pointer holds would be put where it was not.
   if (hand.held) return;
+  const set = nextSet(again);
+  if (!set || fixed(set)) return;
   turnOf++;
   const s = back(again);
   if (!s) return;
@@ -76,7 +89,7 @@ export const redo = () => takeBack(true);
 
 function remove() {
   const s = current();
-  if (hand.tool === "curve" || !s.landmarks[hand.landmark]) return;
+  if (hand.tool === "curve" || !s.landmarks[hand.landmark] || fixed()) return;
   turnOf++;
   remember(s);
   if (s.set.free) {
@@ -90,6 +103,7 @@ function remove() {
 }
 
 function setAbsent(s, i, absent) {
+  if (fixed()) return;
   turnOf++;
   remember(s);
   s.absent[i] = absent;
@@ -120,7 +134,8 @@ function foot(wait) {
   footFor = now;
   if (key !== hintFor || wait) {
     hintFor = wait ? "" : key;
-    $("#hint").replaceChildren(...(wait ? [wait] : hint(s, next)));
+    const why = refusal?.map((text) => make("span", { className: "alert" }, text));
+    $("#hint").replaceChildren(...(why ? [why[0]] : wait ? [wait] : hint(s, next)));
   }
   $("#scale span").style.width = `${width}px`;
   $("#scale small").textContent = text;
@@ -128,8 +143,14 @@ function foot(wait) {
   $("#scale").style.visibility = scaleless ? "hidden" : "";
   // As wide as its longest bar, so that nothing moves while one zooms.
   $("#scale").style.width = `${longest + 10 + widthOf(text, FONT.small)}px`;
-  makeRoom(Boolean(wait));
+  makeRoom(Boolean(wait) && !refusal);
+  if (refusal && tight()) {
+    $("#hint").firstChild.textContent = refusal[1];
+    makeRoom(false);
+  }
 }
+/** Whether there is more to say in the bar than there is room for. */
+const tight = () => $("#hint").scrollWidth > $("#hint").clientWidth;
 let zoomText = () => {};
 
 /** What matters less than the landmark and its button goes until the rest has room, and all
@@ -138,7 +159,6 @@ function makeRoom(alone) {
   const [words, scale] = [$("#hint"), $("#scale")];
   const parts = [...$$(".what", words), scale, ...$$(".more", words)];
   for (const part of parts) part.hidden = alone;
-  const tight = () => words.scrollWidth > words.clientWidth;
   for (const part of parts) if (tight()) part.hidden = true;
   // What is wrong is cut off rather than left out; the library has all of it.
   words.classList.remove("tight");
@@ -295,6 +315,7 @@ function chosen() {
     fields = axes.map((axis, k) => {
       const input = make("input", { autocomplete: "off", spellcheck: false });
       const field = { input, spot: null, box: make("label", { className: "field number" }, make("span", { className: "quiet" }, axis), input) };
+      guard(input, () => state.set, tellWhy);
       input.addEventListener("change", () => typed(field, k));
       input.addEventListener("blur", () => current() && chosen());
       input.addEventListener("keydown", (e) => e.key === "Enter" && input.blur());
@@ -311,6 +332,7 @@ function chosen() {
     if (f.input === document.activeElement) return;
     f.spot = spot;
     f.input.disabled = !p;
+    f.input.readOnly = Boolean(s.set.refused);
     f.input.value = texts[k];
   });
   $("#chosen .fields").classList.toggle("three", axes.length === 3);
@@ -333,7 +355,7 @@ function typed({ input, spot }, k) {
   const [value, end] = [Number(text), spot.s.picture?.[k]];
   const p = at(spot);
   why = "";
-  if (!p || !text || !known(spot.s.set)) return chosen();
+  if (!p || !text || !known(spot.s.set) || fixed(spot.s.set)) return chosen();
   if (!Number.isFinite(value)) why = "숫자로 적어야 합니다.";
   else if (spot.s.picture && (value < 0 || value > end)) why = `사진 안의 ${"xy"[k]}는 0부터 ${end}까지입니다.`;
   if (why) return chosen();
@@ -360,7 +382,7 @@ function makeCurves(set) {
       const s = current();
       const value = Math.max(low, Math.min(high, count() + by));
       take();
-      if (value === count()) return;
+      if (value === count() || (!closed && fixed(set))) return;
       remember(s, `count ${c}`);
       const changed = (counts) => counts.map((n, i) => (i === c ? value : n));
       if (closed) s.harmonics = changed(s.harmonics);
@@ -510,6 +532,7 @@ function move(e) {
   }
   if (!held.moved && Math.hypot(x - held.from[0], y - held.from[1]) < 4) return;
   held.moved = true;
+  if (held.spot && fixed()) return;
   if (held.spot) {
     const to = [x + held.offset[0], y + held.offset[1]];
     const step = { spot: held.spot, kind: `drag ${held.id}`, within: Infinity };
@@ -534,20 +557,23 @@ function move(e) {
   draw();
 }
 
-async function release(e) {
+function release(e) {
   const was = hand.held;
   letGo();
   if (!was || was.moved || was.button !== 0 || was.spot || hand.tool !== "landmark") return;
   const i = target();
   if (i === null) return;
-  const s = current();
+  if (!fixed()) during(place(current(), i, was.frame, [e.offsetX, e.offsetY]));
+}
+/** Places a landmark where the canvas was pressed. */
+async function place(s, i, frame, at) {
   const now = turnOf;
   let p = null;
-  if (was.frame) {
-    p = await pick(s, was.frame, [e.offsetX, e.offsetY]).catch(report);
+  if (frame) {
+    p = await pick(s, frame, at).catch(report);
   } else {
-    const place = onPicture(e.offsetX, e.offsetY);
-    if (!s.picture || place.every((v, k) => v >= 0 && v <= s.picture[k])) p = place;
+    const on = onPicture(...at);
+    if (!s.picture || on.every((v, k) => v >= 0 && v <= s.picture[k])) p = on;
   }
   if (!p || s !== current() || now !== turnOf) return;
   // An earlier click may have been answered meanwhile.
@@ -588,6 +614,7 @@ export function key(e) {
   const p = at(spot);
   if (step && p) {
     e.preventDefault();
+    if (fixed()) return;
     const by = step.map((v) => v * (e.shiftKey ? 10 : 1));
     const kind = `arrows ${[spot.landmark, spot.curve, spot.point]}`;
     if (is3d()) {
@@ -697,8 +724,15 @@ export function refresh() {
   showRow(hand.landmark);
 }
 
+/** Puts in the coordinate that is being written, and its field stays in hand. */
+export function putIn() {
+  const field = fields.find((f) => f.input === document.activeElement);
+  field?.input.blur();
+  field?.input.focus();
+}
+
 export function changed(what, s) {
-  if (PAGE.hidden || what === "library") return;
+  if (PAGE.hidden || what === "library" || what === "status") return;
   if (what === "chosen") return refresh();
   // A name that was still being written when this screen was opened.
   if (what === "table") return s === stripOf && strip();

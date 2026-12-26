@@ -2,7 +2,7 @@
 // one hidden canvas and copied from there, so that marks, lines and numbers are drawn by the
 // same code on photographs and on scans.
 
-import { ask, known, report, tell, trouble } from "./state.js";
+import { ask, bytesOf, known, report, tell, trouble } from "./state.js";
 
 const MESH = [
   `#version 300 es
@@ -190,7 +190,7 @@ export function ready(s) {
 
 /** See Scan::bytes in src/scan.rs. */
 async function load(s) {
-  const bytes = await ask("mesh", s.set, { specimen: s.index });
+  const bytes = bytesOf(await ask("mesh", s.set, { specimen: s.index }));
   const [vertices, indices] = new Uint32Array(bytes, 0, 2);
   const [x, y, z, radius, eye] = new Float64Array(bytes, 8, 5);
   s.ball = { centre: [x, y, z], radius, eye };

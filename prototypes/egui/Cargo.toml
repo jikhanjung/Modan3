@@ -18,5 +18,9 @@ modan3-study = { path = "../study" }
 pollster = "1"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
+# eframe brings the same one, but not the trait that switches off its menu.
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "0.30", default-features = false }
+
 [lints.rust]
 unsafe_code = "forbid"

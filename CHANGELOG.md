@@ -6,6 +6,33 @@ convention: breaking changes bump MINOR.
 
 ## [Unreleased]
 
+### Added
+
+- What is changed in an opened library is saved, in both prototypes: names, notes, variables and values,
+  landmarks, curves and numbers of semi-landmarks. There is no button for it: every change, also undoing one,
+  is written at once into the copy that the prototypes keep. The Modan2 library itself is still only read. The
+  bar at the top says "저장됨" (saved). The invented example is not saved.
+- If something cannot be written, for example because the disk is full, the window says so, goes on trying and
+  asks before it closes. A text that is still being written goes in when the window closes.
+- A copy with changes is no longer replaced by the next import. It is kept, and "따로 둔 자료" below the button
+  opens it again.
+- When both prototypes are open side by side, only the one that was started first can change the library. The
+  other one shows it and says why it cannot.
+
+### Changed
+
+- The first start takes over the copy that an earlier version has made. Earlier versions do not find it any more.
+- Correcting a note of several lines keeps its line breaks.
+- An imported library appears when the hands rest for two seconds, so that nothing that is being typed or dragged
+  lands in it.
+
+### Fixed
+
+- In the Tauri prototype, sets without a list of landmarks are read correctly when they have landmarks.
+- A picture that could not be read for a moment is tried again.
+- If the folder with the copy of a library cannot be read, the prototypes say so instead of showing only the example.
+- In the Tauri prototype, a change of the table is not made twice when the web view has to ask a second time.
+
 ## [0.0.1-alpha.5] - 2026-12-26
 
 The fifth test build for choosing the GUI toolkit, still not an application to work with. Variables such as

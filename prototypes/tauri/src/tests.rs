@@ -1,8 +1,11 @@
 use std::path::PathBuf;
+use std::time::Instant;
 
 use serde_json::json;
 
 use super::*;
+
+mod saving;
 
 /// The example, and with it the small library for tests.
 fn with_library(name: &str) -> (Api, PathBuf) {
@@ -19,10 +22,26 @@ fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)
 }
 
+/// Until nothing is being opened any more, and what was opened is there.
 fn wait(api: &Api) {
-    while api.overview().opening.is_some() {
+    until("the end of the opening", || {
+        api.take_over();
+        api.overview().opening.is_none()
+    });
+}
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < end, "waited too long for {what}");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn numbers(bytes: &[u8]) -> Vec<f64> {
+    let (numbers, rest) = bytes.as_chunks::<8>();
+    assert!(rest.is_empty());
+    numbers.iter().map(|b| f64::from_le_bytes(*b)).collect()
 }
 
 fn draft(set: &Set, specimen: usize) -> Draft {
@@ -129,12 +148,10 @@ fn every_command_answers_for_every_specimen() {
         assert_eq!(details.specimens.len(), set.entries.len());
         assert_ne!(details.analysis.is_some(), details.why.is_some());
         let points: usize = details.specimens.iter().flat_map(|s| &s.traces).sum();
-        let marks = set.dimension * details.landmarks.len() * set.entries.len();
-        let bytes = api.coordinates(set.id).unwrap();
-        assert_eq!(bytes.len(), 8 * (marks + 2 * points));
-        let numbers: Vec<f64> = (bytes.as_chunks::<8>().0.iter())
-            .map(|b| f64::from_le_bytes(*b))
-            .collect();
+        let marks: usize = details.specimens.iter().map(|s| s.landmarks).sum();
+        assert_eq!(marks, details.landmarks.len() * set.entries.len());
+        let numbers = numbers(&api.coordinates(set.id).unwrap());
+        assert_eq!(numbers.len(), set.dimension * marks + 2 * points);
         let each = set.dimension * set.landmarks.len();
         for (i, entry) in set.entries.iter().enumerate() {
             let own = numbers[i * each..(i + 1) * each].chunks(set.dimension);
@@ -406,6 +423,63 @@ fn a_table_is_changed_and_taken_back_in_order() {
     );
     api.back(true, &[]).unwrap();
     assert_eq!(text(&photos(&api), 1, 1), "울산");
+}
+
+#[test]
+fn a_change_that_is_asked_for_twice_is_made_once() {
+    let api = Api::open(None, None);
+    let id = photos(&api).id;
+    let names = || -> Vec<String> {
+        let set = photos(&api);
+        set.variables.iter().map(|v| v.name.clone()).collect()
+    };
+    let before = names();
+    let [first, second] = [&*before[0], &*before[1]];
+    let ask = |turn, what: &serde_json::Value| {
+        let made = api.once(turn, || api.change(id, edit(what.clone()), &[]));
+        made.map(|made| json!(made))
+    };
+    let back = |turn, again| json!(api.once(turn, || api.back(again, &[])).unwrap());
+    // A page counts from any number on.
+    let mut turn = (7, 40);
+    let mut twice = |what| {
+        turn.1 += 1;
+        let made = ask(turn, &what);
+        let after = names();
+        assert_eq!((ask(turn, &what), names()), (made.clone(), after.clone()));
+        (made, after)
+    };
+
+    // Each of these would do something else the second time.
+    let (made, after) = twice(json!({ "add": "층" }));
+    assert_eq!(made.unwrap()["table"]["variables"][2]["name"], "층");
+    assert_eq!(after, [first, second, "층"]);
+    let (_, after) = twice(json!({ "move": { "variable": 0, "to": 1 } }));
+    assert_eq!(after, [second, first, "층"]);
+    let (_, after) = twice(json!({ "remove": 0 }));
+    assert_eq!(after, [first, "층"]);
+    let (made, after) = twice(json!({ "add": "층" }));
+    assert!(made.is_err() && after.len() == 2);
+    let turn = |number: u64| (7, 44 + number);
+    let made = back(turn(1), false);
+    assert_eq!((back(turn(1), false), names().len()), (made, 3));
+    let made = back(turn(2), true);
+    assert_eq!((back(turn(2), true), names().len()), (made, 2));
+
+    // An older one that comes late is not made, and the last one is still known.
+    assert!(ask(turn(1), &json!({ "remove": 0 })).is_err());
+    back(turn(2), true);
+    assert_eq!(names(), [first, "층"]);
+    // Both at once.
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| back(turn(3), false));
+        }
+    });
+    assert_eq!(names(), [second, first, "층"]);
+    // A page that is loaded anew begins to count again.
+    ask((8, 1), &json!({ "remove": 2 })).unwrap();
+    assert_eq!(names(), [second, first]);
 }
 
 #[test]

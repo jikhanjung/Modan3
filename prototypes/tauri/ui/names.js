@@ -60,6 +60,14 @@ export function clipped(text, font, room) {
   return cut(largest(all.length - 1, (n) => widthOf(cut(n), font) <= room));
 }
 
+/** The beginning of a name, where its end says nothing that the beginning does not. */
+export function begun(text, font, room) {
+  if (widthOf(text, font) <= room) return text;
+  const all = letters(text);
+  const cut = (n) => `${all.slice(0, n).join("").trimEnd()}…`;
+  return cut(largest(all.length - 1, (n) => widthOf(cut(n), font) <= room));
+}
+
 /** A name in one or two lines. */
 function wrapped(text, font, room) {
   if (!text || widthOf(text, font) <= room) return [text];

@@ -3,9 +3,11 @@
 
 import { $, $$, ask, choice, choose, code, current, derive, ended, enter, finish, groupOf, invoke, latest, library, look, make, meaning, onPress, placed, report, ring, settle, short, sortBy, state, takeBack, textOf, untraced, write, written } from "./state.js";
 import { context, curvesOf, casedCurve, casedWires, dots, fitted, gap, grid, markIcon, onto } from "./draw.js";
-import { FONT, clipped, fits, holds, nameIn, putName, widthOf } from "./names.js";
+import * as hands from "./hands.js";
+import { FONT, begun, clipped, fits, holds, nameIn, putName, widthOf } from "./names.js";
 import { lay, portrait as portraitOf } from "./pictures.js";
 import { Camera, normal, paintMesh, ready, turn, usable } from "./surface.js";
+import { attend, refused, status, writes } from "./saving.js";
 import * as table from "./table.js";
 import { repaint, sketch, unwatch, watch } from "./tiles.js";
 import * as variables from "./variables.js";
@@ -94,6 +96,7 @@ function startImport() {
   $("#open-library").addEventListener("click", async () => {
     choosing = true;
     importing();
+    hands.begin();
     try {
       await invoke("open_library");
     } finally {
@@ -106,23 +109,79 @@ function startImport() {
     importing();
     invoke("stop_import");
   });
-  const list = $("#warnings");
-  const show = (on) => {
-    list.hidden = !on;
-    if (on) $("button", list).focus();
-    else $("#not-moved").focus();
-  };
-  $("#not-moved").addEventListener("click", () => show(list.hidden));
-  $("button", list).addEventListener("click", () => show(false));
-  list.addEventListener("keydown", (e) => e.key === "Escape" && show(false));
-  addEventListener("pointerdown", (e) => {
-    if (!list.hidden && !e.target.closest("#warnings, #not-moved")) list.hidden = true;
+  const close = floating($("#not-moved"), $("#warnings"));
+  $("#warnings button").addEventListener("click", close);
+  floating($("#aside"), $("#copies"), () => {
+    // It says how long ago each was changed.
+    copies();
+    attend();
   });
+  const list = $("#copies ul");
+  list.addEventListener("click", async (e) => {
+    const button = e.target.closest("button");
+    if (!button) return;
+    $("#copies").hidden = true;
+    hands.begin();
+    await invoke("open_again", { number: button.number });
+    await look();
+  });
+  // From one to the next, as in a menu.
+  list.addEventListener("keydown", (e) => {
+    const all = $$("button", list);
+    const by = { ArrowUp: -1, ArrowDown: 1 }[e.key];
+    const to = by && all[all.indexOf(document.activeElement) + by];
+    if (by) e.preventDefault();
+    to?.focus();
+  });
+}
+/** Makes `words` open a list beside them, and Escape or a press elsewhere close it. Returns what
+ *  closes it for somebody who goes on where it was opened. */
+function floating(words, list, opens = () => {}) {
+  const close = () => {
+    list.hidden = true;
+    words.focus();
+  };
+  words.addEventListener("click", () => {
+    if (!list.hidden) return close();
+    list.hidden = false;
+    opens();
+    $("button", list)?.focus();
+  });
+  list.addEventListener("keydown", (e) => e.key === "Escape" && close());
+  addEventListener("pointerdown", (e) => {
+    if (!list.contains(e.target) && !words.contains(e.target)) list.hidden = true;
+  });
+  return close;
+}
+
+let copiesFor = "";
+/** The copies that were put aside: what is in each, when it was changed, and what opens it. */
+function copies() {
+  const all = status.aside.copies;
+  const key = JSON.stringify(all);
+  // While it is pressed a button must stay.
+  if (key === copiesFor) return;
+  copiesFor = key;
+  const row = ({ number, title, size, age }) => {
+    const button = make("button", { className: "button", number }, "열기");
+    const room = 288 - widthOf(size, FONT.text) - 8;
+    const name = make("b", { title: widthOf(title, FONT.bold) > room ? title : "" }, begun(title, FONT.bold, room));
+    button.setAttribute("aria-label", `${title} ${size} 열기`);
+    return make("li", {}, make("div", {}, make("p", {}, name, " ", size), make("p", { className: "quiet" }, age)), button);
+  };
+  const focused = document.activeElement?.closest("#copies button")?.number;
+  $("#copies ul").replaceChildren(...all.map(row));
+  if (focused !== undefined) $$("#copies button").find((button) => button.number === focused)?.focus();
 }
 
 /** The words below the tree. */
 function importing() {
-  const { opening, report, failure } = library;
+  const { opening, report, failure, newer, explanation } = library;
+  $("#explanation").textContent = explanation;
+  $("#aside").hidden = Boolean(opening) || !status.aside.words;
+  $("#aside").textContent = status.aside.words ?? "";
+  if ($("#aside").hidden) $("#copies").hidden = true;
+  if (!$("#copies").hidden) copies();
   $("#open-library").hidden = Boolean(opening);
   $("#open-library").disabled = choosing;
   $("#open-library").textContent = choosing ? "파일 창이 열려 있습니다" : "Modan2 자료 열기…";
@@ -140,12 +199,13 @@ function importing() {
   } else {
     filled = 0;
   }
-  $("#brought").hidden = !report || Boolean(opening);
+  // At the start there is no report, but maybe a copy with later changes.
+  const sentences = [...(report?.sentences ?? []), ...(newer ? [newer] : [])];
+  $("#brought").hidden = !sentences.length || Boolean(opening);
+  $("#brought div").replaceChildren(...sentences.map((text) => make("p", {}, text)));
+  $("#not-moved").hidden = true;
   if (report) {
     const n = (v) => v.toLocaleString("ko");
-    const [brought, lost = ""] = report.sentences;
-    $("#brought p").textContent = brought;
-    $("#lost").textContent = lost;
     $("#not-moved").hidden = !report.warnings.length;
     $("#not-moved").textContent = `그대로 옮기지 못한 것 ${n(report.warnings.length)}건`;
     $("#warnings ul").replaceChildren(...report.warnings.map((text) => make("li", {}, text)));
@@ -339,6 +399,8 @@ let writer = null;
 let kept = null;
 /** The first variable that there is no room for. */
 let left = null;
+/** Why a fact cannot be changed, and which. */
+let refusal = null;
 function startFacts() {
   writer = new Writer($("#facts"), { key: factKey, began: () => {}, wrote: () => {}, left: () => putFact(), offer: (text) => putFact(text) });
   // The first press of a double click has opened a fact, and what lies below it may have moved.
@@ -418,6 +480,22 @@ function facts() {
   // It was removed.
   if (writer.s && !factOf(writer.field)) putFact();
   lie();
+  refuse();
+}
+/** Says right below a fact why it cannot be changed. */
+function refuse() {
+  const words = $("#refusal");
+  const fact = refusal && factOf(refusal.field);
+  words.hidden = !fact;
+  if (!fact) return;
+  const panel = $("#facts").getBoundingClientRect();
+  const room = panel.width - 32;
+  const { why, short, field } = refusal;
+  words.textContent = widthOf(why, FONT.text) + 20 > room ? short : why;
+  const { left, bottom } = factOf(field).getBoundingClientRect();
+  // As far to the left as it must be to stay in the panel.
+  const most = panel.width - 16 - Math.ceil(widthOf(words.textContent, FONT.text) + 20);
+  Object.assign(words.style, { left: `${Math.max(8, Math.min(left - panel.left, most))}px`, top: `${bottom - panel.top + 4}px` });
 }
 /** Goes to the table and takes the value of the chosen specimen in hand there. */
 function showInTable(field) {
@@ -433,11 +511,22 @@ function lie(field = writer.field) {
   const [panel, box] = [$("#facts"), fact].map((element) => element.getBoundingClientRect());
   writer.lie(box.left - panel.left, box.top - panel.top, box.width);
 }
+/** Whether a fact cannot be changed. Then it says why right below it. */
+const fixed = (s, field) =>
+  refused(s.set, (why, short) => {
+    refusal = why ? { why, short, field } : null;
+    if (s === current()) refuse();
+  });
 function openFact(field) {
   putFact();
+  const s = current();
+  const only = fixed(s, field);
+  // The set is just being replaced.
+  if (only && !s.set.refused) return;
   lie(field);
-  writer.open(current(), field, { note: "메모" }[field] ?? field.name);
-  writer.edit();
+  writer.open(s, field, { note: "메모" }[field] ?? field.name);
+  // It can be copied all the same.
+  if (!only) writer.edit();
 }
 /** Ends the change of a fact. What has been written goes in, or another `text`. */
 async function putFact(text = writer.text) {
@@ -452,7 +541,8 @@ async function putFact(text = writer.text) {
   if (why) report(why);
 }
 function factKey(e) {
-  const { field } = writer;
+  const { s, field } = writer;
+  if (writes(e) && fixed(s, field)) return e.preventDefault();
   const mod = e.ctrlKey || e.metaKey || e.altKey;
   const by = { ArrowUp: -1, ArrowDown: 1 }[e.key];
   /** To the fact before or after it, or to none. */
@@ -685,6 +775,17 @@ export function leave() {
   variables.hide();
 }
 
+/** Puts in what is being written. What is in hand stays there. */
+export function putIn() {
+  table.save();
+  const { field } = writer;
+  if (writer.s) {
+    putFact();
+    factOf(field)?.focus();
+  }
+  variables.save().catch(report);
+}
+
 /** Whether something is being written that is no change yet. */
 export const unfinished = () => table.unfinished() || writer.unfinished || variables.unfinished();
 
@@ -736,10 +837,8 @@ export async function back(again) {
 }
 
 export function changed(what, s, more) {
-  if (what === "library") {
-    tree();
-    importing();
-  }
+  if (what === "library") tree();
+  if (what === "library" || what === "status") importing();
   if (PAGE.hidden) return;
   if (what === "chosen") {
     if (shownSet === state.set) chosen();

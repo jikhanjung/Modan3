@@ -42,8 +42,13 @@ wall; own database with a newly designed schema and a read-only Modan2 importer.
   at its middle): two points that close fold the deformation grid. Found with the demo data.
 - Results that Modan2 has saved are counted but not taken over. Decide whether to show them, to compute
   them again, or to say so when a library is imported.
-- What is edited in the prototypes is not saved. The core can write names, notes, variables and values to a
-  library; the prototypes keep everything in memory. Needed before any syncing (devlog P03).
+- Saving in the prototypes (devlog 010): not tried yet in the real Tauri window, on macOS (Cmd+Q, quitting from the
+  Dock, logging out) and on a network drive. A window that may only look does not take over when the other one closes.
+- Before the real GUI: a text that is refused when the window closes (a name of a variable that exists already) is
+  dropped without a word. An error code for a full disk in the core instead of comparing the text of SQLite.
+- What has been changed is in the analysis only after the next start of the prototypes.
+- Copies that were put aside because of changes (devlog 010) cannot be removed in the prototypes, and each holds all
+  pictures and models. Changes exist only in the copy on that computer until there is a backup or an export.
 - Editing the table (devlog 009): not tried yet with a real Korean input method, with a real spreadsheet on the
   other side of the clipboard, and in the web views of Windows and macOS.
 - Specimens with a missing landmark: Modan2 estimates it, Modan3 leaves the specimen out, so the components

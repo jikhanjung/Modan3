@@ -1,13 +1,15 @@
 // What the program knows: the data sets with the user's changes, which specimen is chosen, and
 // how to ask Rust for what follows from them. And the small parts that pages are made of.
 
+import { attend, begin, keepCounts, keepMarks, say } from "./saving.js";
+
 export const { invoke } = window.__TAURI__.core;
 export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
 /** The tree of the sets, the state of an import, and whether a change of a table can be taken
  *  back or done again; see Overview in src/lib.rs. */
-export const library = { sets: [], opening: null, report: null, failure: null, history: [false, false] };
+export const library = { sets: [], opening: null, report: null, failure: null, asked: false, explanation: "", newer: null, history: [false, false] };
 /** The chosen set, as `load` makes it. It remembers which of its specimens is chosen. */
 export const state = { set: null };
 /** Nothing if the set is empty. */
@@ -15,8 +17,9 @@ export const current = () => state.set?.specimens[state.set.chosen];
 
 const listeners = [];
 /** Calls back with what has changed: "library", the tree or an import; "chosen"; "specimen";
- *  "picture" when one has arrived; "table" with the set and what `change` was told; or "repaint"
- *  for everything that is painted; or "draft" when something is written that is no change yet. */
+ *  "picture" when one has arrived; "table" with the set and what `change` was told; "repaint" for
+ *  everything that is painted; "draft" when something is written that is no change yet; "status"
+ *  when saving is doing differently; or "room" when a notice has come or gone. */
 export const listen = (callback) => listeners.push(callback);
 export const tell = (what, whose, more) => listeners.forEach((callback) => callback(what, whose, more));
 
@@ -30,8 +33,7 @@ const GONE = Symbol("the set is not there any more");
 export function report(error) {
   if (error === GONE) return;
   console.error(error);
-  $("#notice span").textContent = String(error).replace(/^Error: /, "");
-  $("#notice").hidden = false;
+  say(String(error).replace(/^Error: /, ""));
 }
 
 // Data sets --------------------------------------------------------------------------------
@@ -47,6 +49,10 @@ export async function look() {
 }
 /** Whether a set has not been replaced by a new import. */
 export const known = (set) => loaded.get(set.id) === set;
+
+/** The bytes of an answer. If the web view has once refused Tauri's own way for them, each comes as a
+ *  number from then on. */
+export const bytesOf = (answer) => (answer instanceof ArrayBuffer ? answer : Uint8Array.from(answer).buffer);
 
 /** Asks Rust for something of a set. If that is gone nobody wants to hear of it. */
 export async function ask(command, set, args) {
@@ -78,45 +84,56 @@ export async function enter(id) {
   tell("chosen", current());
 }
 
-/** See Details and `coordinates` in src/details.rs. */
+/** See Details in src/details.rs and `coordinates` in src/drawn.rs. */
 async function load(id) {
-  const [set, bytes] = await Promise.all([invoke("details", { set: id }), invoke("coordinates", { set: id })]);
-  const numbers = new Float64Array(bytes);
-  const n = set.landmarks.length;
-  let next = n * set.dimension * set.specimens.length;
+  const [set, answer] = await Promise.all([invoke("details", { set: id }), invoke("coordinates", { set: id })]);
+  const numbers = new Float64Array(bytesOf(answer));
+  let next = 0;
   // Of a landmark that is not there, the first coordinate says why.
   const point = (at, size) => {
     if (!Number.isFinite(numbers[at])) return null;
     return size === 2 ? [numbers[at], numbers[at + 1]] : [numbers[at], numbers[at + 1], numbers[at + 2]];
   };
+  const lengths = new Map(set.specimens.map((s) => [s, s.traces]));
+  /** The shapes of specimens, each with so many landmarks. */
+  const read = (specimens, many) => {
+    const shapes = specimens.map((s) => {
+      const places = Array.from({ length: many(s) }, () => (next += set.dimension) - set.dimension);
+      return { set, landmarks: places.map((at) => point(at, set.dimension)), absent: places.map((at) => numbers[at] === Infinity) };
+    });
+    shapes.forEach((shape, i) => {
+      shape.traces = lengths.get(specimens[i]).map((length) => Array.from({ length }, () => point((next += 2) - 2, 2)));
+    });
+    return new Map(shapes.map((shape, i) => [specimens[i], shape]));
+  };
+  const now = read(set.specimens, (s) => s.landmarks);
+  const before = read(set.specimens.filter((s) => s.before !== null), (s) => s.before);
+  // What was misread would be saved with the next change.
+  if (next !== numbers.length) throw "자료를 제대로 읽지 못했습니다. 다시 고르세요.";
   set.solid = set.dimension === 3;
   /** Then the user places as many landmarks as there are to be. */
-  set.free = n === 0;
-  set.counts = set.curves.map((c) => c.count);
+  set.free = !set.landmarks.length;
   const lined = new Set(set.strokes.slice(0, set.edges).flat());
   /** The landmarks that no line leads to. */
   set.loose = set.landmarks.flatMap((_, i) => (lined.has(i) ? [] : [i]));
   set.specimens.forEach((s, index) => {
-    const own = index * n * set.dimension;
-    const places = Array.from({ length: n }, (_, i) => own + i * set.dimension);
     Object.assign(s, {
-      set,
+      ...now.get(s),
       index,
-      landmarks: places.map((at) => point(at, set.dimension)),
-      absent: places.map((at) => numbers[at] === Infinity),
-      traces: s.traces.map((length) => Array.from({ length }, () => point((next += 2) - 2, 2))),
       harmonics: set.curves.map(() => 8),
       version: 0,
       asked: -1,
-      changed: false,
       derived: null,
       written: new Map(),
     });
+    const then = before.get(s) ?? s;
     // Enough to know a change: points are never changed in place.
-    s.analysedAs = [...s.landmarks, ...open(s)];
+    s.analysedAs = [...then.landmarks, ...open(then)];
+    s.changed = differs(s);
     /** What it lacks for the analysis: landmarks, curves or, if all is there, a shape. */
-    s.lacks = s.analysed ? null : short(s) ? "landmarks" : untraced(s) ? "curves" : "shape";
+    s.lacks = s.analysed ? null : short(then) ? "landmarks" : untraced(then) ? "curves" : "shape";
   });
+  begin(set);
   /** The variables that sort the specimens on each screen, or null, and the one whose marks are
    *  shown if none does. That stays the same however the values change. */
   set.by = {};
@@ -131,6 +148,13 @@ async function load(id) {
 
 /** What the analysis takes from the curves of a specimen. */
 const open = (s) => s.traces.filter((_, c) => !s.set.curves[c].closed).flat();
+
+/** Whether its landmarks or open curves are not those that were analysed. */
+function differs(s) {
+  const now = [...s.landmarks, ...open(s)];
+  const same = (p, q) => p === q || (p && q && p.every((v, k) => v === q[k]));
+  return now.length !== s.analysedAs.length || now.some((p, i) => !same(p, s.analysedAs[i]));
+}
 
 /** What `lacks` says of a specimen, in words. */
 export const lacking = { landmarks: "덜 찍은", curves: "곡선을 찍지 않은", shape: "형상을 비교할 수 없는" };
@@ -155,14 +179,42 @@ export function groupOf(s, by) {
   return (text && by.groups?.find((g) => g.name === text)) || null;
 }
 
-/** The "picture" or "model" of a specimen cannot be read. Then it is shown without. */
+/** The "picture" or "model" of a specimen cannot be read. Then it is shown without, until `lookAgain`
+ *  finds it. */
 export function trouble(s, what, why) {
   if (why === GONE) return;
+  // It may have been asked for more than once.
+  if (s[what]) s.lost = { what, was: s[what], problem: s.problem };
   s.problem = `${what === "model" ? "모델을" : "사진을"} 열지 못했습니다. ${why}`;
   s[what] = null;
   s.version++;
   derive(s);
   tell("specimen", s);
+}
+
+/** Looks whether what could not be read of a specimen, or of all, can be read now: the folder may have
+ *  been away for a moment only. Until it is there nothing changes on the screen. */
+export async function lookAgain(all = [...loaded.values()].flatMap((set) => set.specimens)) {
+  for (const s of all) {
+    const { lost } = s;
+    if (!lost || lost.looking) continue;
+    lost.looking = true;
+    try {
+      // Rust reads the whole file for each of them, and has little to send.
+      const specimen = s.index;
+      if (lost.what === "model") await ask("pick", s.set, { specimen, origin: [0, 0, 2], direction: [0, 0, -1] });
+      else await ask("picture", s.set, { specimen, part: [[0, 0], lost.was], size: [1, 1], cut: false });
+    } catch {
+      lost.looking = false;
+      continue;
+    }
+    s.lost = null;
+    s.problem = lost.problem;
+    s[lost.what] = lost.was;
+    s.version++;
+    derive(s);
+    tell("specimen", s);
+  }
 }
 
 /** Runs one request at a time and drops all that wait but the newest. */
@@ -201,7 +253,8 @@ function take(set, { variables, grouping, words }, places = [], back = false) {
     if (place !== null) variables[place] = Object.assign(before[i], variables[place]);
   });
   set.grouping = variables[grouping] ?? null;
-  words.forEach(([name, note], i) => Object.assign(set.specimens[i], { name, note }));
+  // A note can have several lines, and is shown and changed in one. Rust keeps them.
+  words.forEach(([name, note], i) => Object.assign(set.specimens[i], { name, note: clean(note) }));
   for (const [screen, v] of Object.entries(set.by)) {
     // Somebody may take its removal back. A new one with its name is another one.
     const again = back && variables.find((v, i) => v.name === set.removed[screen] && !places.includes(i));
@@ -257,6 +310,13 @@ export function inTurn(run) {
   return made;
 }
 
+/** This page, for Rust. */
+const PAGE = crypto.getRandomValues(new Uint32Array(1))[0];
+let turn = 0;
+/** Tauri sends a request again if its answer does not arrive, but Rust may have made the change. With
+ *  a number it makes none twice; see Api::once in src/table.rs. */
+const once = (args) => ({ ...args, kept: kept(), turn: [PAGE, ++turn] });
+
 /** Changes a table. `edit` gives an Edit of src/table.rs when its turn has come. Resolves to what
  *  has become of it, or `why` nothing has. `told` goes along to those who listen; `done` is
  *  called before them. */
@@ -265,12 +325,13 @@ function change(set, edit, told = {}, done = () => {}) {
   return inTurn(async () => {
     let made;
     try {
-      made = { ...told, ...(await ask("change", set, { edit: edit(), kept: kept() })) };
+      made = { ...told, ...(await ask("change", set, once({ edit: edit() }))) };
     } catch (error) {
       if (error === GONE) return {};
       made = { ...told, why: String(error) };
     } finally {
       flying--;
+      attend();
     }
     done();
     if (made.history) library.history = made.history;
@@ -308,7 +369,8 @@ export const copied = (set, specimens, fields) =>
  *  that it was about, or to nothing. */
 export const takeBack = (again) =>
   inTurn(async () => {
-    const { table, done, history } = await invoke("back", { again, kept: kept() });
+    const { table, done, history } = await invoke("back", once({ again }));
+    attend();
     library.history = history;
     const set = loaded.get(done?.set);
     if (!set) return null;
@@ -323,9 +385,8 @@ export const takeBack = (again) =>
 /** Call after a change of the landmarks or curves of a specimen. */
 export function touch(s) {
   s.version++;
-  const now = [...s.landmarks, ...open(s)];
-  const same = (p, q) => p === q || (p && q && p.every((v, k) => v === q[k]));
-  s.changed = now.length !== s.analysedAs.length || now.some((p, i) => !same(p, s.analysedAs[i]));
+  keepMarks(s);
+  s.changed = differs(s);
   if (short(s)) s.size = null;
   derive(s);
   tell("specimen", s);
@@ -335,6 +396,7 @@ export function touch(s) {
 export function setCounts(set, counts) {
   if (String(counts) === String(set.counts)) return;
   set.counts = counts;
+  keepCounts(set);
   for (const s of set.specimens) s.version++;
 }
 
