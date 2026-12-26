@@ -1616,7 +1616,11 @@ pub(crate) mod tests {
         drop(opened(&shelf, Some(library())));
         numbers(&shelf, &[3]);
 
-        fs::remove_dir_all(part).unwrap();
+        // Another thread may be moving the copy there at the same moment.
+        until("nothing in the way", || {
+            let _ = fs::remove_dir_all(&part);
+            !part.exists()
+        });
         assert_eq!(opened(&shelf, None).len(), 2);
         // Another thread may have been faster.
         until("nothing of it", || {

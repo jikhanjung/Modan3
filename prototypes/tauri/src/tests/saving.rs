@@ -4,16 +4,6 @@ use modan3_study::{ELSEWHERE, ELSEWHERE_SHORT, UNSAVED};
 
 use super::*;
 
-/// Removes the folder of a window that is not needed any more. What it still has to do there may
-/// take a moment.
-fn clear(api: Api, folder: &Path) {
-    drop(api);
-    until("an empty folder", || {
-        let _ = std::fs::remove_dir_all(folder);
-        !folder.exists()
-    });
-}
-
 fn first(api: &Api) -> Arc<Set> {
     api.state().imported[0].clone()
 }

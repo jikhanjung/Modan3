@@ -17,6 +17,16 @@ fn with_library(name: &str) -> (Api, PathBuf) {
     (api, folder)
 }
 
+/// Removes the folder of a window that is not needed any more. What it still has to do there may
+/// take a moment.
+fn clear(api: Api, folder: &Path) {
+    drop(api);
+    until("an empty folder", || {
+        let _ = std::fs::remove_dir_all(folder);
+        !folder.exists()
+    });
+}
+
 fn fixture() -> PathBuf {
     let fixture = "../../crates/modan3-core/tests/fixtures/modan2_library/Modan2.db";
     Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)
@@ -104,7 +114,7 @@ fn an_imported_library_comes_before_the_example() {
     assert_eq!(why, "이 자료는 이제 없습니다.");
     assert!(again.coordinates(old).is_err() && again.mesh(old, 0).is_err());
     assert!(again.derive(old, 0, draft(&photos(&again), 0)).is_err());
-    std::fs::remove_dir_all(folder).unwrap();
+    clear(again, &folder);
 }
 
 /// As when the program is started with a library.
@@ -133,7 +143,7 @@ fn the_last_copy_is_opened_if_an_import_brings_nothing() {
     wait(&api);
     assert_eq!(copied(&api), 2);
     assert!(api.overview().failure.is_none());
-    std::fs::remove_dir_all(folder).unwrap();
+    clear(api, &folder);
 }
 
 #[test]
@@ -193,7 +203,7 @@ fn every_command_answers_for_every_specimen() {
                 .is_err()
         );
     }
-    std::fs::remove_dir_all(folder).unwrap();
+    clear(api, &folder);
 }
 
 #[test]
@@ -580,5 +590,5 @@ fn the_changes_of_a_library_that_is_replaced_are_forgotten() {
         (&json!(example), &json!([false, true]))
     );
     assert_eq!(photos(&api).entries[0].name, "KE-001");
-    std::fs::remove_dir_all(folder).unwrap();
+    clear(api, &folder);
 }
