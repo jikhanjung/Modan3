@@ -6,6 +6,14 @@ convention: breaking changes bump MINOR.
 
 ## [Unreleased]
 
+## [0.0.1-alpha.6] - 2026-12-26
+
+The sixth test build for choosing the GUI toolkit, still not an application to work with. What is changed in an
+opened Modan2 library is now saved and is there again at the next start. The changes are only in the copy on this
+computer, and there is no backup of it yet, so keep important work in Modan2. Please try closing the window in the
+middle of something, and opening both programs side by side. `README.txt` in the archive says how to start the
+programs and what else to look at. The programs are not code-signed, so Windows and macOS warn on first start.
+
 ### Added
 
 - What is changed in an opened library is saved, in both prototypes: names, notes, variables and values,
