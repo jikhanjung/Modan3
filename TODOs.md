@@ -23,6 +23,9 @@ wall; own database with a newly designed schema and a read-only Modan2 importer.
   specimen still seems to deform when it is turned in perspective (if so, look at the light next).
 - With the next specimen in space, egui goes back to the first direction and 100 %, while Tauri keeps
   direction, zoom and place. Decide which, write it into `docs/design.md` and make both follow it.
+- A curve is drawn as a smooth line through the points of its trace, but its semi-landmarks lie on the straight lines
+  between them (`curve.rs` in the core). With few points they stand visibly beside the line. Decide which of the two is
+  the curve; the core and both prototypes have to agree, and the results change with it.
 - Tauri prototype: the first look at the shape space takes 0.15 to 0.2 s, a little over the goal of 0.15 s.
 - egui prototype: when eframe moves to wgpu 31, whose Vulkan no longer crashes in older Intel drivers on
   Windows, look again at the order in `prototypes/egui/src/start.rs` (devlog 006).
